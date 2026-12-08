@@ -527,6 +527,7 @@ function newDraft() {
     think_pause: L.think_pause.default,
     search_announcement: t("new.search"),
     expressiveness: "lots",
+    voice_emotion: false,
     fallback_message: t("new.fallback"),
     personality: personalityTemplate(""),
     wake_word: true,
@@ -1136,7 +1137,27 @@ function voiceSection() {
         <div class="voice-grid">${presetVoices().map((v) => voiceCard({ code: v.code })).join("")}</div>
       </div></div>
     ${sliderField({ field: "speed", label: esc(t("voice.speed")), value: d.speed, min: L.min, max: L.max, step: 0.01, help: esc(t("voice.speed_help")) })}
+    <div class="act-option share-option" data-wrap="voice_emotion">
+      <label class="switch"><input type="checkbox" id="f-voice-emotion" ${d.voice_emotion ? "checked" : ""}><span class="track" aria-hidden="true"></span> ${esc(t("voice.emotion"))}</label>
+      <small class="note">${esc(t("voice.emotion_help"))}</small>
+      <div id="emotion-note">${emotionNoteHtml()}</div>
+    </div>
   </section>`;
+}
+
+// El tono por frase (voice_emotion) solo lo actúan las voces integradas de
+// Qwen3-TTS con el modelo 1.7B (voice_settings.supports_tone).
+function emotionNoteHtml() {
+  const d = S.draft;
+  if (!d?.voice_emotion) return "";
+  const why = !isPresetVoice(d.voice) ? t("voice.emotion_need_preset")
+    : S.data?.voice_settings?.qwen_model !== "1.7B" ? t("voice.emotion_need_17b") : "";
+  return why ? `<div class="callout warn"><div>${esc(why)}</div></div>` : "";
+}
+
+function renderEmotionNote() {
+  const box = $("#emotion-note");
+  if (box) box.innerHTML = emotionNoteHtml();
 }
 
 function voiceCard(v) {
@@ -1201,7 +1222,7 @@ function behaviorSection() {
 
 // Lo que dice solo (buscar, herramientas, crear, pensar, trabarse): por
 // tipo, generado por su modelo según la personalidad o una lista fija.
-const PHRASE_KINDS = ["search", "tool", "create", "wait", "fallback"];
+const PHRASE_KINDS = ["search", "tool", "create", "wait", "fallback", "listen"];
 
 function phrasesSettings(d) {
   const P = d.phrases || {};
@@ -1675,6 +1696,7 @@ function selectVoice(code) {
     el.classList.toggle("selected", on);
     el.setAttribute("aria-checked", String(on));
   });
+  renderEmotionNote();
   afterChange("voice");
 }
 
@@ -4433,16 +4455,23 @@ async function askAssistant(key, lang, group, epoch, round = null, cue = null) {
   // Frases propias: antes de una herramienta lenta y si tarda en contestar.
   const phraseLang = spokenLang(lang);
   phrasePool(key, phraseLang);
-  let announced = false;
+  // Como en las mejores voces: si tarda, lo dice en voz alta, y si sigue
+  // tardando (una búsqueda larga), lo vuelve a decir con otras palabras; a
+  // lo sumo 3 veces por respuesta y nunca encima de la anterior.
+  const said = { n: 0, at: 0 };
   const announce = (kind) => {
-    if (announced || speech || !voiceActive() || HF.queued || epoch !== CHAT.epoch) return;
+    if (speech || !voiceActive() || HF.queued || epoch !== CHAT.epoch || CHAT.speaking) return;
+    const now = performance.now();
+    if (said.n >= 3 || (said.n && now - said.at < (kind === "wait" ? 7000 : 2500))) return;
     const text = pickPhrase(key, phraseLang, kind);
     if (!text) return;
-    announced = true;
+    said.n++;
+    said.at = now;
     CHAT.speaker = key;
     CHAT.announce = speakText(text, phraseLang, ttsParamsFor(key, phraseLang));
   };
   const waitTimer = setTimeout(() => announce("wait"), 4500);
+  const waitAgain = setInterval(() => { if (said.n) announce("wait"); }, 3000);
   let live = null; // el mensaje que se va escribiendo
   let speech = null; // la cola de voz de esta respuesta
   // En modo voz el texto aparece mientras se dice, no mientras se genera:
@@ -4556,7 +4585,9 @@ async function askAssistant(key, lang, group, epoch, round = null, cue = null) {
               CHAT.speaker = key;
               speech = speechStream();
             }
-            speech.push(ev.text, sayLang, ttsParamsFor(key, sayLang), followsVoice() ? reveal : null);
+            // `tone`: cómo decir esta frase (voice_emotion), lo eligió el modelo.
+            const tts = { ...ttsParamsFor(key, sayLang), ...(ev.tone ? { tone: ev.tone } : {}) };
+            speech.push(ev.text, sayLang, tts, followsVoice() ? reveal : null);
           }
         } else if (ev.type === "reset" && epoch === CHAT.epoch) {
           dropLive();
@@ -4589,6 +4620,7 @@ async function askAssistant(key, lang, group, epoch, round = null, cue = null) {
     else error = e.message;
   }
   clearTimeout(waitTimer);
+  clearInterval(waitAgain);
   if (CHAT.chatAbort === ctrl) CHAT.chatAbort = null;
 
   if (epoch !== CHAT.epoch) return false;
@@ -5237,7 +5269,7 @@ const TTS_CACHE = new Map();
 const TTS_CACHE_MAX = 150;
 
 async function ttsUrl(text, tts) {
-  const key = JSON.stringify([text, tts.voice, tts.speed, tts.lang]);
+  const key = JSON.stringify([text, tts.voice, tts.speed, tts.lang, tts.tone || ""]);
   if (TTS_CACHE.has(key)) {
     const url = TTS_CACHE.get(key);
     TTS_CACHE.delete(key);
@@ -5254,6 +5286,11 @@ async function ttsUrl(text, tts) {
     throw new Error(data?.error || `HTTP ${res.status}`);
   }
   const url = URL.createObjectURL(await res.blob());
+  // Habló la voz de respaldo mientras Qwen3-TTS se prepara: no se guarda.
+  if (res.headers.get("X-TTS-Stand-In")) {
+    STAND_IN.add(url);
+    return url;
+  }
   TTS_CACHE.set(key, url);
   while (TTS_CACHE.size > TTS_CACHE_MAX) {
     const [oldKey, oldUrl] = TTS_CACHE.entries().next().value;
@@ -5844,6 +5881,70 @@ function micLevel(conv) {
   return Math.sqrt(sum / conv.buf.length);
 }
 
+// ── "Mhm" mientras hablas (backchannel) ───────────────────────────────
+// Como en las mejores voces: en una pausa corta a mitad de lo que dices, el
+// asistente de la página dice bajito un "mhm" o "ajá" (frases "listen",
+// escritas por su modelo en su idioma y su personalidad, ver phrases.py)
+// para mostrar que te escucha. Solo con expresividad "Algo" (rara vez) o
+// "Mucha", nunca seguidos y nunca en la pausa que cierra tu turno (la de
+// "Pausa para pensar"). Los audios se preparan antes, para que suenen al
+// instante.
+const BACKCHANNEL = {
+  pauseMs: 550, // pausa tuya en la que cabe un "mhm" (múltiplo de 50, el paso de la escucha)
+  minTalkMs: { lots: 3000, some: 6000 }, // lo que tienes que haber hablado desde el último
+  chance: { lots: 0.7, some: 0.5 },
+  max: { lots: 3, some: 1 }, // por frase
+  volume: 0.6,
+};
+const BC = { urls: {}, el: null, until: 0, last: null };
+const STAND_IN = new Set(); // audios de la voz de respaldo (Qwen3-TTS preparándose)
+
+const backchannelId = (lang) => [S.view?.name || "", lang, S.draft?.voice, S.draft?.speed].join("|");
+
+async function prepareBackchannels(lang) {
+  if (!BACKCHANNEL.max[S.draft?.expressiveness || "lots"]) return;
+  const id = backchannelId(lang);
+  if (BC.urls[id]) return;
+  const list = phrasePool(HOST, lang)?.listen;
+  if (!list?.length) return; // todavía cargando: se intenta en la próxima escucha
+  BC.urls[id] = [];
+  const tts = ttsParamsFor(HOST, lang);
+  try {
+    // De a uno (Qwen atiende una sola síntesis a la vez) y solo unos pocos.
+    for (const text of shuffled(list).slice(0, 3)) {
+      const url = await ttsUrl(text, tts);
+      if (STAND_IN.has(url)) throw new Error("stand-in voice");
+      BC.urls[id].push(url);
+    }
+  } catch {
+    delete BC.urls[id]; // se vuelve a intentar en la próxima escucha
+  }
+}
+
+function backchannelUrl(lang) {
+  const list = BC.urls[backchannelId(lang)] || [];
+  const options = list.length > 1 ? list.filter((u) => u !== BC.last) : list;
+  return options.length ? options[Math.floor(Math.random() * options.length)] : null;
+}
+
+function playBackchannel(url) {
+  BC.el ||= new Audio();
+  const a = BC.el;
+  a.volume = BACKCHANNEL.volume;
+  BC.last = url;
+  BC.until = performance.now() + 1500;
+  a.onended = () => { BC.until = performance.now() + 250; }; // + la cola del eco
+  a.onerror = () => {
+    // El audio ya no está (la caché de la página lo soltó): se prepara otro.
+    BC.until = 0;
+    for (const [id, list] of Object.entries(BC.urls)) {
+      if (list.includes(url)) delete BC.urls[id];
+    }
+  };
+  a.src = url;
+  a.play().catch(() => { BC.until = 0; });
+}
+
 // Graba una frase: mide el ruido de fondo, empieza cuando el volumen supera
 // el umbral y termina tras CHAT.pauseMs de silencio ("Pausa para pensar",
 // 2 s por defecto; antes 0,9 s fijos cortaban la pregunta al pensar). VAD
@@ -5871,6 +5972,12 @@ function captureUtterance(conv, { barge = false, carry = null } = {}) {
     let speechAt = barge ? performance.now() : 0;
     let silentMs = 0;
     let finished = false;
+    // "Mhm" en tus pausas (ver BACKCHANNEL): no al interrumpirlo.
+    const bcLevel = barge ? "" : (S.draft?.expressiveness || "lots");
+    const bcLang = spokenLang(CHAT.lang);
+    if (BACKCHANNEL.max[bcLevel]) prepareBackchannels(bcLang);
+    let talkMs = 0;
+    let bcCount = 0;
 
     const finish = (keep) => {
       if (finished) return;
@@ -5905,7 +6012,20 @@ function captureUtterance(conv, { barge = false, carry = null } = {}) {
           finish(false); // sin voz: se reinicia la grabación para no acumular silencio
         }
       } else {
-        silentMs = level > threshold * 0.8 ? 0 : silentMs + 50;
+        // Mientras suena un "mhm" nuestro (y su eco) cuenta como silencio.
+        const voiced = now >= BC.until && level > threshold * 0.8;
+        silentMs = voiced ? 0 : silentMs + 50;
+        if (voiced) talkMs += 50;
+        if (silentMs === BACKCHANNEL.pauseMs && bcCount < (BACKCHANNEL.max[bcLevel] || 0)
+            && talkMs >= BACKCHANNEL.minTalkMs[bcLevel] && CHAT.pauseMs >= BACKCHANNEL.pauseMs + 500
+            && !CHAT.busy && !CHAT.speaking && Math.random() < BACKCHANNEL.chance[bcLevel]) {
+          const url = backchannelUrl(bcLang);
+          if (url) {
+            playBackchannel(url);
+            bcCount++;
+            talkMs = 0;
+          }
+        }
         if (silentMs >= CHAT.pauseMs || now - speechAt > 30000) finish(true);
       }
     }, 50);
@@ -6368,6 +6488,10 @@ function bindMain() {
     } else if (target.id === "f-shared") {
       S.draft.shared = target.checked;
       afterChange("shared");
+    } else if (target.id === "f-voice-emotion") {
+      S.draft.voice_emotion = target.checked;
+      renderEmotionNote();
+      afterChange("voice_emotion");
     } else if (target.id === "color-custom") {
       setColor(target.value);
       renderColorPicker();

@@ -17,7 +17,7 @@ Qwen3-TTS habla 10 idiomas (QWEN_LANGUAGES). En los otros 21 del pipeline
 la voz clonada usa su voz de respaldo de Supertonic (`fallback_voice`).
 
 Con `compile` (por defecto) se usan CUDA graphs (ver qwen_graph.py y
-qwen_worker.py): unos segundos de preparación y ~3,6× tiempo real. Mientras
+qwen_worker.py): unos segundos de preparación y ~5-6× tiempo real. Mientras
 se prepara (warm_up_async, que la app lanza al arrancar si algún asistente
 usa una voz clonada), las respuestas salen con la voz de respaldo en vez de
 quedarse esperando; las muestras de la interfaz sí esperan.

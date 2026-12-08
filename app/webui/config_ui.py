@@ -932,11 +932,6 @@ def _model_sees_images(model: str) -> bool:
     return caps is None or "vision" in caps  # None: esta versión de Ollama no lo informa
 
 
-def _speech_chunks(text: str) -> list:
-    chunker = assistant_common.SpeechChunker()
-    return chunker.feed(text) + chunker.flush()
-
-
 def _chat_request(data: dict, sess=None):
     """(cfg, shared_context, history, lang, estilo, idiomas_auto, grupo) a
     partir del borrador que manda la interfaz — se usa la configuración en
@@ -1151,12 +1146,15 @@ class Handler(BaseHTTPRequestHandler):
     def _state(self) -> dict:
         return build_state(self._sess)
 
-    def _send_bytes(self, body: bytes, ctype: str, status: int = 200, cache: str = "no-store") -> None:
+    def _send_bytes(self, body: bytes, ctype: str, status: int = 200, cache: str = "no-store",
+                    headers: dict = None) -> None:
         self.send_response(status)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", cache)
         self.send_header("X-Content-Type-Options", "nosniff")
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         for cookie in getattr(self, "_cookies", None) or []:  # clave del acceso por red y sesión del perfil
             self.send_header("Set-Cookie", cookie)
         self._cookies = []
@@ -2083,12 +2081,16 @@ class Handler(BaseHTTPRequestHandler):
             speed = min(2.0, max(0.5, float(data.get("speed") or 1.0)))
         except (TypeError, ValueError):
             speed = 1.0
+        info = {}
         try:
-            wav = chat_runtime.synthesize(text, voice, speed, str(data.get("lang") or "es"))
+            wav = chat_runtime.synthesize(text, voice, speed, str(data.get("lang") or "es"),
+                                          tone=str(data.get("tone") or "")[:120], info=info)
         except Exception as e:  # noqa: BLE001
             traceback.print_exc()
             raise store.ConfigError(tr("tts_failed", error=e), status=500)
-        self._send_bytes(wav, "audio/wav")
+        # La voz de respaldo mientras Qwen3-TTS se prepara: que la página
+        # no lo guarde como el audio de esa voz.
+        self._send_bytes(wav, "audio/wav", headers={"X-TTS-Stand-In": "1"} if info.get("stand_in") else None)
 
     def _add_voice(self) -> None:
         """Voz clonada nueva a partir de un audio (lo que el navegador sube:
@@ -2298,19 +2300,34 @@ class Handler(BaseHTTPRequestHandler):
             return
         # Modo voz: frases para la voz a medida que llegan. Sin idioma fijado
         # (Whisper dudó) se dicen al final, cuando el revisor ya dijo en qué
-        # idioma salió la respuesta (la voz lo necesita).
-        chunker = assistant_common.SpeechChunker() if style == "voice" else None
+        # idioma salió la respuesta (la voz lo necesita). Con tono por frase
+        # (voice_emotion), las marcas {tone: …} no se muestran: van con su
+        # frase ("tone") a /api/tts.
+        tones = style == "voice" and chat_runtime.voice_tones_for(cfg)
+        splitter = (assistant_common.ToneSplitter(assistant_common.SpeechChunker(), tones=tones)
+                    if style == "voice" else None)
+        later = []  # frases sin idioma todavía
+
+        def say(sentence: str, tone: str, say_lang: str) -> None:
+            emit({"type": "say", "text": sentence, "lang": say_lang, **({"tone": tone} if tone else {})})
 
         def on_text(kind: str, text: str) -> None:
             if kind == "reset":
-                if chunker:
-                    chunker.reset()
+                if splitter:
+                    splitter.reset()
+                later.clear()
                 emit({"type": "reset"})
                 return
-            emit({"type": "delta", "text": text})
-            if chunker and lang:
-                for sentence in chunker.feed(text):
-                    emit({"type": "say", "text": sentence, "lang": lang})
+            said = []
+            if splitter:
+                text, said = splitter.feed(text)
+            if text:
+                emit({"type": "delta", "text": text})
+            for sentence, tone in said:
+                if lang:
+                    say(sentence, tone, lang)
+                else:
+                    later.append((sentence, tone))
 
         try:
             previous = str(data.get("summary") or "")[:chat_store.SUMMARY_MAX]
@@ -2335,11 +2352,15 @@ class Handler(BaseHTTPRequestHandler):
                     # Memoria, recordatorios, listas, documentos… (app/core/skills.py)
                     skill_ctx=skill_ctx,
                     on_text=on_text,
+                    tones=tones,
                 )
-            if chunker:
-                rest = chunker.flush() if lang else _speech_chunks(reply)
-                for sentence in rest:
-                    emit({"type": "say", "text": sentence, "lang": reply_lang})
+            if splitter:
+                shown, said = splitter.finish()
+                if shown:
+                    emit({"type": "delta", "text": shown})
+                for sentence, tone in later + said:
+                    say(sentence, tone, reply_lang)
+            reply = assistant_common.strip_tones(reply, any_braces=tones).strip()
             emit({"type": "reply", "text": reply, "lang": reply_lang})
             # El resumen de lo viejo, después de responder: la página ya
             # está hablando y lo recibe al final del mismo flujo.

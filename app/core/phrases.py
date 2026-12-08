@@ -1,7 +1,8 @@
 """
 Short phrases an assistant says on its own (voice mode): when it searches the
 web, uses another tool, starts creating an image or video, takes long to
-think, or when its reply gets stuck.
+think, or when its reply gets stuck; and "listen", the backchannels ("mhm",
+"ajá") it says softly when the user pauses mid-turn (see app.js, captureUtterance).
 
 Per assistant and kind (`phrases` in assistants.yaml, see config_store):
 - "auto" (default): written by the assistant's own model in its personality,
@@ -22,7 +23,7 @@ import time
 
 from app import paths
 
-KINDS = ("search", "tool", "create", "wait", "fallback")
+KINDS = ("search", "tool", "create", "wait", "fallback", "listen")
 MODES = ("auto", "fixed")
 PHRASES_DIR = os.path.join(paths.CONFIG_DIR, "phrases")
 MAX_PHRASES = 20
@@ -36,6 +37,10 @@ PURPOSE = {
     "create": "right before starting to create an image, edit a photo or make a video, which takes a while",
     "wait": "when the answer is taking a few seconds, to let the user know it's still thinking",
     "fallback": "when its own reply got stuck or failed, asking the user to repeat or rephrase",
+    "listen": ("softly, while the USER is still talking and pauses for a moment, to show it is listening without "
+               "interrupting: a backchannel sound or word of one or two words, like the local equivalents of "
+               "\"mhm\", \"uh-huh\", \"yeah\", \"right\" or \"I see\"; only acknowledgements, never a word that "
+               "calls for attention or takes the turn (like \"hey\" or \"listen\")"),
 }
 
 DEFAULTS = {
@@ -53,6 +58,7 @@ DEFAULTS = {
         "fallback": ["Se me trabó la respuesta, ¿puedes repetir la pregunta?", "Perdón, me perdí. ¿Me lo repites?",
                      "Ups, algo falló. ¿Lo puedes decir otra vez?", "No me salió bien, ¿me lo preguntas de nuevo?",
                      "Me enredé un poco, ¿lo repites?", "Disculpa, no pude responder. ¿Lo intentamos otra vez?"],
+        "listen": ["Mhm.", "Ajá.", "Sí.", "Ajá, sí.", "Ya veo.", "Claro."],
     },
     "en": {
         "search": ["Searching the web.", "Let me look that up.", "One moment, I'll search for it.",
@@ -69,6 +75,7 @@ DEFAULTS = {
         "fallback": ["My answer got stuck, can you repeat the question?", "Sorry, I lost track. Could you say that again?",
                      "Oops, something went wrong. Can you repeat that?", "That didn't come out right, can you ask again?",
                      "I got tangled up, could you repeat it?", "Sorry, I couldn't answer. Shall we try again?"],
+        "listen": ["Mhm.", "Uh-huh.", "Yeah.", "Right.", "I see.", "Mm-hm."],
     },
 }
 
@@ -92,8 +99,12 @@ def defaults(lang: str, kind: str) -> list:
     return list((DEFAULTS.get((lang or "")[:2]) or DEFAULTS["en"])[kind])
 
 
+# Bump when KINDS or the prompt change: the cached phrases are regenerated.
+_VERSION = "3"
+
+
 def _key(cfg: dict) -> str:
-    raw = "|".join(str(cfg.get(k) or "") for k in ("name", "label", "base_model", "personality"))
+    raw = _VERSION + "|" + "|".join(str(cfg.get(k) or "") for k in ("name", "label", "base_model", "personality"))
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:12]
 
 
@@ -141,17 +152,21 @@ def generate(cfg: dict, lang: str) -> dict:
         "You write the short phrases a voice assistant says out loud in specific moments, fully in character. "
         f"Its personality:\n<<<\n{cfg.get('personality', '')[:6000]}\n>>>\n\n"
         f"Write 8 different phrases for each moment, in {_language_name(lang)} only, as this assistant would say "
-        "them (its tone, slang and attitude). Each one short (3 to 14 words), natural when spoken, different from "
+        "them (its tone, slang and attitude). Each one short (3 to 14 words; the \"listen\" ones only one or two "
+        "words), natural when spoken, different from "
         "the others, plain words only: no emojis, no stage directions, no quotes, no placeholders. They must not "
         "promise a specific result, mention a specific topic, or address the user by a name.\n\nMoments:\n" + kinds
     )
     data = structured_request(OLLAMA_URL, cfg["base_model"], [
         {"role": "system", "content": system},
         {"role": "user", "content": "Write the phrases now."},
-    ], schema, max_tokens=1500)
+    ], schema, max_tokens=1800)
     if not data:
         raise RuntimeError("the model returned nothing usable")
     out = {k: clean_list(data.get(k)) for k in KINDS}
+    # Backchannels must be tiny: a long one would talk over the user.
+    short = [p for p in out["listen"] if len(p.split()) <= 3 and len(p) <= 24]
+    out["listen"] = short or sorted(out["listen"], key=len)[:4]
     if not all(out.values()):
         raise RuntimeError("some kinds came back empty")
     return out
@@ -211,6 +226,12 @@ def pool(cfg: dict, lang: str, log=None) -> dict:
         fixed = clean_list(s.get("fixed"))
         if s.get("mode", "auto") == "fixed" and fixed:
             out[kind] = fixed
+            continue
+        # Backchannels hardly depend on the personality, and the small models
+        # slip in words that take the turn ("Oye."): the curated ones when the
+        # language has them, the generated ones otherwise.
+        if kind == "listen" and (lang or "")[:2] in DEFAULTS:
+            out[kind] = defaults(lang, kind)
             continue
         if gen is None:
             gen = generated(cfg, lang) or {}

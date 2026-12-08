@@ -89,8 +89,9 @@ def _load_tts():
     return _tts
 
 
-def _synthesize_custom(text: str, voice: dict, lang: str, wait: bool = False) -> bytes:
-    """WAV con una voz clonada (Qwen3-TTS, en su propio proceso)."""
+def _synthesize_custom(text: str, voice: dict, lang: str, wait: bool = False, tone: str = "") -> bytes:
+    """WAV con una voz de Qwen3-TTS (clonada o predefinida, en su propio
+    proceso); `tone`: cómo decirlo (solo lo actúan las que supports_tone)."""
     import tempfile
 
     from app.voice.qwen_tts import engine
@@ -98,7 +99,7 @@ def _synthesize_custom(text: str, voice: dict, lang: str, wait: bool = False) ->
     fd, tmp = tempfile.mkstemp(suffix=".wav", dir=paths.AUDIO_DIR)
     os.close(fd)
     try:
-        reply = engine().synthesize(text, voice, lang, tmp, wait=wait)
+        reply = engine().synthesize(text, {**voice, "instruct": tone} if tone else voice, lang, tmp, wait=wait)
         with open(tmp, "rb") as f:
             data = f.read()
     finally:
@@ -108,31 +109,48 @@ def _synthesize_custom(text: str, voice: dict, lang: str, wait: bool = False) ->
             pass
     log("voice", f"{voice['code']} [{lang}] with Qwen3-TTS on {engine().device}: {reply['seconds']:.2f}s for "
                  f"{reply['audio_seconds']:.1f}s of audio (RTF {reply['seconds'] / max(reply['audio_seconds'], 0.01):.2f}) "
-                 f"«{_short(text)}»")
+                 + (f"tone «{tone}» " if tone else "") + f"«{_short(text)}»")
     return data
 
 
-def synthesize(text: str, voice: str, speed: float = 1.0, lang: str = "es", wait: bool = False) -> bytes:
+def voice_tones_for(cfg: dict) -> bool:
+    """¿Marca el modelo el tono de cada frase por voz? Si el asistente lo
+    tiene activado (`voice_emotion`) y su voz lo puede actuar
+    (voice_settings.supports_tone: voces integradas de Qwen3-TTS 1.7B)."""
+    from app.core import voice_settings
+
+    return bool(cfg.get("voice_emotion")) and voice_settings.supports_tone(cfg.get("voice"))
+
+
+def synthesize(text: str, voice: str, speed: float = 1.0, lang: str = "es", wait: bool = False,
+               tone: str = "", info: dict = None) -> bytes:
     """Devuelve un WAV (bytes) con `text` dicho por `voice`: una voz de
     Supertonic ("M5") o una clonada ("custom:<id>", con Qwen3-TTS; en los
-    idiomas que no habla, o si no está disponible, su voz de respaldo)."""
+    idiomas que no habla, o si no está disponible, su voz de respaldo).
+    `tone`: cómo decirlo ("Warm and amused."), para las voces que lo actúan
+    (ver voice_settings.supports_tone); las demás lo ignoran.
+    `info["stand_in"]`: True si habló la voz de respaldo solo por ahora
+    (Qwen3-TTS preparándose o caído): ese audio no se guarda en la caché,
+    para no quedarse con la voz equivocada cuando Qwen esté listo."""
     from supertonic.config import AVAILABLE_LANGUAGES
     from app.core import voice_settings
     from app.voice.qwen_tts import speaks
-    from app.voice.supersonictts import CONFIG, SYNTH_LOCK, _VARIATION_SELECTORS_RE, _numbers_to_words
+    from app.voice.supersonictts import CONFIG, SYNTH_LOCK, _VARIATION_SELECTORS_RE, _numbers_to_words, trim_silence
 
     custom = voice_settings.get_voice(voice) if voice_settings.is_qwen(voice) else None
-    key = (text, voice, custom["stamp"] if custom else "", round(float(speed), 2), lang)
+    tone = " ".join(str(tone or "").split())[:120] if voice_settings.supports_tone(voice) else ""
+    key = (text, voice, custom["stamp"] if custom else "", round(float(speed), 2), lang, tone)
     with _tts_lock:
         if key in _tts_cache:
             _tts_cache.move_to_end(key)
             log("voice", f"cached, no regeneration: «{_short(text)}»")
             return _tts_cache[key]
 
+    stand_in = False
     if voice_settings.is_qwen(voice):
         if custom and speaks(lang):
             try:
-                data = _synthesize_custom(_VARIATION_SELECTORS_RE.sub("", text).strip(), custom, lang, wait)
+                data = _synthesize_custom(_VARIATION_SELECTORS_RE.sub("", text).strip(), custom, lang, wait, tone)
                 with _tts_lock:
                     _tts_cache[key] = data
                     while len(_tts_cache) > _TTS_CACHE_SIZE:
@@ -145,7 +163,10 @@ def synthesize(text: str, voice: str, speed: float = 1.0, lang: str = "es", wait
                     log("voice", f"Qwen3-TTS voice {voice} warming up; speaking with fallback voice in the meantime")
                 else:
                     log("voice", f"Qwen3-TTS voice {voice} unavailable ({e}); using fallback voice", "warn")
+                stand_in = True
         voice = custom["fallback_voice"] if custom else "M5"
+    if info is not None:
+        info["stand_in"] = stand_in
 
     tts_lang = lang if lang in AVAILABLE_LANGUAGES else "na"
     clean = _numbers_to_words(_VARIATION_SELECTORS_RE.sub("", text).strip(), tts_lang)
@@ -165,13 +186,14 @@ def synthesize(text: str, voice: str, speed: float = 1.0, lang: str = "es", wait
             )
             seconds = time.time() - t0
         samplerate = model.sample_rate
-        audio = np.asarray(wav, dtype=np.float32).reshape(-1)
+        audio = trim_silence(np.asarray(wav, dtype=np.float32).reshape(-1), samplerate)
         buf = io.BytesIO()
         sf.write(buf, audio, samplerate, format="WAV", subtype="PCM_16")
         data = buf.getvalue()
-        _tts_cache[key] = data
-        while len(_tts_cache) > _TTS_CACHE_SIZE:
-            _tts_cache.popitem(last=False)
+        if not stand_in:
+            _tts_cache[key] = data
+            while len(_tts_cache) > _TTS_CACHE_SIZE:
+                _tts_cache.popitem(last=False)
     audio_seconds = len(audio) / samplerate
     log("voice", f"{voice} [{lang}] on {_tts_device}: {seconds:.2f}s for {audio_seconds:.1f}s of audio "
                  f"(RTF {seconds / max(audio_seconds, 0.01):.2f}) «{_short(text)}»")
@@ -556,7 +578,7 @@ CUES = {
 
 def chat(cfg: dict, shared_context: str, history: list, reply_lang: str, on_tool_call=None, style: str = "text",
          auto_langs=None, on_places=None, group=None, on_group=None, cue: str = None, on_file=None,
-         skill_ctx=None, on_text=None) -> tuple:
+         skill_ctx=None, on_text=None, tones: bool = False) -> tuple:
     """Una respuesta del asistente descrito por `cfg` (formato de
     config_store.assistant_view, puede ser un borrador sin guardar).
     Devuelve (texto, idioma de la respuesta).
@@ -573,7 +595,9 @@ def chat(cfg: dict, shared_context: str, history: list, reply_lang: str, on_tool
     `skill_ctx`: quién pregunta (app/core/skills.Ctx): suma las habilidades
     que dependen del perfil (memoria, recordatorios, listas, documentos…).
     `on_text(tipo, texto)`: la respuesta en streaming ("delta"/"reset", ver
-    assistant_common.ask_with_tools)."""
+    assistant_common.ask_with_tools).
+    `tones`: por voz, el modelo marca el tono de cada frase ({tone: …}, ver
+    voice_tones_for); la respuesta devuelta trae las marcas."""
     from app.core import skills
     from app.core.assistant_engine import OLLAMA_URL, TOOLS, call_tool
     from app.tools.nearby_places import locate_place, search_nearby
@@ -662,6 +686,7 @@ def chat(cfg: dict, shared_context: str, history: list, reply_lang: str, on_tool
         on_event=_log_event(label),
         style=style,
         expressiveness=cfg.get("expressiveness", "lots"),
+        voice_tones=tones,
         auto_langs=auto_langs,
         info=info,
         assistant_name=label,

@@ -606,7 +606,17 @@ RESPONSE_STYLES = {
         "essentials first; a greeting or a yes/no question gets one sentence. If the answer is a list, say the "
         "three most important items concretely and offer to go on with the rest. No generic intro like \"great "
         "question\". Don't end every reply with a question or an offer; only when it really helps. This length "
-        "rule takes priority over any other length instruction, including your personality's."
+        "rule takes priority over any other length instruction, including your personality's.\n"
+        "Talk, don't recite: everyday words and contractions in the register of the user's language and region "
+        "(if you know their country, the words people use there, not slang from other countries), short "
+        "sentences, one idea at a time, and none of the connectors of written text (\"furthermore\", \"in "
+        "conclusion\", \"it is important to note\"). Say numbers, times and units the way people say them aloud. "
+        "Vary how you start and react from one reply to the next, never open with the same word twice in a row, "
+        "and don't repeat the user's question back. Match the user's energy: brief and light for small talk, "
+        "calm and clear when they're stressed, warm when they share something personal. Stay with what they're "
+        "talking about: don't jump to unrelated topics or offer things they didn't ask for. What the user says "
+        "reaches you through speech recognition: if a message looks garbled, cut off or doesn't make sense in "
+        "context, say briefly what you understood and ask, instead of guessing."
     ),
     "text": (
         "Reply mode: WRITTEN CHAT. The user READS your reply on screen (if it's also read aloud, the formatting "
@@ -667,8 +677,30 @@ EXPRESSIVENESS = {
 }
 
 
-def _turn_reminder(style: str, reply_lang: str, auto_langs=None) -> str:
+# Tono de voz por frase (`voice_emotion` de cada asistente, solo con voces
+# que lo pueden actuar: ver voice_settings.supports_tone). El modelo escribe
+# una marca {tone: …} antes de la frase; no se muestra ni se lee: va como
+# instrucción (`instruct`) a Qwen3-TTS para esa frase y las siguientes,
+# hasta la próxima marca (ver ToneSplitter). Lo decide el modelo según lo
+# que dice y cómo viene la charla, no una tabla de emociones.
+VOICE_TONE_RULE = (
+    "VOICE TONE: your voice can act. Right before a sentence, write a tone tag in curly braces: a few English "
+    "words that tell your voice HOW to say what follows (emotion, energy, pace, volume), e.g. {tone: warm and "
+    "amused} or {tone: quiet, slow and sympathetic}. Choose it yourself from what you are saying, the user's mood "
+    "and the moment in the conversation, the way an actor reads a line: excited news sounds excited, bad news "
+    "gentle, a joke playful, a warning serious, plain facts friendly and relaxed. The tag is never read aloud or "
+    "shown: it sets the voice for the sentences after it, until the next tag. Put one at the very start of every "
+    "reply and a new one only where the feeling really changes (usually one or two per reply). It is the only "
+    "way to mark how to say something: never describe your tone in words or in parentheses, brackets or "
+    "asterisks."
+)
+_TONE_REMINDER = "(Start your spoken reply with a {tone: …} tag that fits this moment.)"
+
+
+def _turn_reminder(style: str, reply_lang: str, auto_langs=None, voice_tones: bool = False) -> str:
     parts = [_STYLE_REMINDERS.get(style, "")]
+    if voice_tones and style == "voice":
+        parts.append(_TONE_REMINDER)
     if reply_lang:
         parts.append(f"(Reply only in {language_label(reply_lang)}.)")
     elif auto_langs:
@@ -688,7 +720,7 @@ def turn_context(history: list, dynamic_context: str = None) -> str:
 
 def build_system_message(personality: str, shared_context: str = None, reply_lang: str = None, history: list = None,
                          style: str = None, auto_langs=None, dynamic_context: str = None,
-                         expressiveness: str = "lots") -> str:
+                         expressiveness: str = "lots", voice_tones: bool = False) -> str:
     """Arma el system prompt completo para una petición: la `personality`
     de assistants.yaml (lo específico de ESE asistente) más el
     `shared_context` (reglas operativas comunes a todos, ver
@@ -726,7 +758,8 @@ def build_system_message(personality: str, shared_context: str = None, reply_lan
     if shared_context:
         parts.append(shared_context)
     parts += [_usuario_ctx(), RESPONSE_STYLES.get(style, ""),
-              EXPRESSIVENESS.get(expressiveness, "") if style == "voice" else "", dynamic_context or ""]
+              EXPRESSIVENESS.get(expressiveness, "") if style == "voice" else "",
+              VOICE_TONE_RULE if voice_tones and style == "voice" else "", dynamic_context or ""]
     if reply_lang:
         name = language_label(reply_lang)
         parts.append(
@@ -1043,11 +1076,12 @@ class _Release:
     respuesta…), on_text("reset", "") para que la página lo borre y corte
     la voz."""
 
-    def __init__(self, on_text, tool_names, gate=None, hold_if=None):
+    def __init__(self, on_text, tool_names, gate=None, hold_if=None, strip=None):
         self.on_text = on_text
         self.tool_names = tool_names
         self.gate = gate
         self.hold_if = hold_if  # texto → True si desde ahí ya no conviene soltar nada (acotaciones)
+        self.strip = strip or (lambda t: t)  # lo que no cuenta para juzgar el comienzo (marcas de tono)
         self.out = ""    # ya entregado en esta respuesta
         self.held = ""   # recibido y todavía retenido
 
@@ -1064,9 +1098,11 @@ class _Release:
             text = _INVISIBLE_RE.sub("", self.held).lstrip()
             # Una llamada escrita como texto ('[TOOL_CALLS]…', '{"name"…',
             # 'web_search{…}'): se retiene la ronda entera (ver _text_tool_calls).
-            if text[:1] in ("[", "{", "`", "<") or _leaked_tool_call(text, self.tool_names):
+            # Una marca de tono al comienzo ("{tone: …} Hola") no cuenta.
+            probe = self.strip(text).lstrip()
+            if probe[:1] in ("[", "{", "`", "<") or _leaked_tool_call(probe, self.tool_names):
                 return
-            if len(text) < 12 and not _SPEECH_BREAK_RE.search(text):
+            if len(probe) < 12 and not _SPEECH_BREAK_RE.search(probe):
                 return
             self.held = text
         self.on_text("delta", self.held)
@@ -1100,7 +1136,9 @@ class SpeechChunker:
     sueltas muy cortas. Si la primera frase es muy larga se corta en una
     coma: es la única que se espera antes de oír algo."""
 
-    def __init__(self, min_chars: int = 20, first_max: int = 140):
+    # first_max: 140 → 100 para que la primera frase suene antes (con
+    # Qwen3-TTS 1.7B, ~1,7 s de síntesis para 140 caracteres; ~1,2 s para 100).
+    def __init__(self, min_chars: int = 20, first_max: int = 100):
         self.min_chars = min_chars
         self.first_max = first_max
         self.buf = ""
@@ -1135,6 +1173,89 @@ class SpeechChunker:
     def reset(self) -> None:
         self.buf = ""
         self.started = False
+
+
+# Marcas de tono (ver VOICE_TONE_RULE): "{tone: warm and amused}". Con el
+# tono activado también vale "{warm and amused}" (a veces se olvidan del
+# "tone:"): por voz no hay otras llaves que decir. El espacio que sigue a la
+# marca se va con ella.
+_TONE_RE = re.compile(r"\{\s*tone\s*[:=]\s*([^{}\n]{0,80}?)\s*\}[ \t]*", re.I)
+_TONE_ANY_RE = re.compile(r"\{\s*(?:tone\s*[:=]\s*)?([^{}\n]{0,80}?)\s*\}[ \t]*", re.I)
+
+
+def strip_tones(text: str, any_braces: bool = False) -> str:
+    """`text` sin marcas de tono (lo que se muestra y se guarda)."""
+    return (_TONE_ANY_RE if any_braces else _TONE_RE).sub("", text or "")
+
+
+def clean_tone(raw: str) -> str:
+    """La marca como instrucción para Qwen3-TTS ("Warm and amused."), o ""
+    si no dice nada."""
+    tone = " ".join(str(raw or "").split()).strip(" .,;:-")[:80]
+    if not re.search(r"[^\W\d_]", tone):
+        return ""
+    return tone[:1].upper() + tone[1:] + "."
+
+
+class ToneSplitter:
+    """Separa las marcas de tono del texto que llega en streaming y arma las
+    frases para la voz con `chunker` (SpeechChunker). feed() devuelve (texto
+    para mostrar, [(frase, tono)] listas para decir); el tono es el de la
+    última marca ("" si no hubo). Una marca a mitad de frase corta ahí, para
+    que cada trozo suene con el suyo. Una "{" sin cerrar se retiene hasta
+    ver si es una marca. Sin `tones` solo trocea (las llaves no se tocan)."""
+
+    def __init__(self, chunker: "SpeechChunker" = None, tones: bool = True):
+        self.chunker = chunker
+        self.tones = tones
+        self.tone = ""
+        self.pending = ""
+        self.eat_space = False  # la marca terminó el trozo anterior: su espacio llega ahora
+
+    def _said(self, text: str) -> list:
+        if not self.chunker or not text:
+            return []
+        return [(s, self.tone) for s in self.chunker.feed(text)]
+
+    def feed(self, text: str) -> tuple:
+        if not self.tones:
+            return text, self._said(text)
+        text = self.pending + text
+        self.pending = ""
+        if self.eat_space:
+            text = text.lstrip(" \t")
+            self.eat_space = not text
+        i = text.rfind("{")
+        if i >= 0 and "}" not in text[i:] and len(text) - i <= 100 and "\n" not in text[i:]:
+            text, self.pending = text[:i], text[i:]
+        shown, said, pos = [], [], 0
+        for m in _TONE_ANY_RE.finditer(text):
+            piece = text[pos:m.start()]
+            shown.append(piece)
+            said += self._said(piece)
+            if self.chunker:
+                said += [(s, self.tone) for s in self.chunker.flush()]
+            self.tone = clean_tone(m.group(1)) or self.tone
+            pos = m.end()
+            self.eat_space = pos == len(text)
+        shown.append(text[pos:])
+        said += self._said(text[pos:])
+        return "".join(shown), said
+
+    def finish(self) -> tuple:
+        """Al terminar la respuesta: (lo retenido, [(frase, tono)] que faltan)."""
+        rest, self.pending = self.pending, ""
+        said = self._said(rest)
+        if self.chunker:
+            said += [(s, self.tone) for s in self.chunker.flush()]
+        return rest, said
+
+    def reset(self) -> None:
+        self.tone = ""
+        self.pending = ""
+        self.eat_space = False
+        if self.chunker:
+            self.chunker.reset()
 
 
 # Antes de la primera ronda (solo con streaming), y en paralelo con ella:
@@ -1222,6 +1343,7 @@ def ask_with_tools(
     on_text=None,
     dynamic_context: str = None,
     expressiveness: str = "lots",
+    voice_tones: bool = False,
 ) -> str:
     """Lógica común de conversación con herramientas para cualquier
     asistente de assistants.yaml. Llama directo a `model` (el base_model de
@@ -1276,19 +1398,26 @@ def ask_with_tools(
     herramienta?" se hace antes y en paralelo con la primera ronda
     (_needs_tool) y, si no se usó ninguna herramienta y el idioma ya está
     fijado, no hace falta la revisión completa del borrador.
+
+    `voice_tones` (solo por voz): el modelo marca el tono de cada frase con
+    {tone: …} (VOICE_TONE_RULE). Las marcas siguen en el texto que se
+    entrega y en el que se devuelve (quien llama las separa con
+    ToneSplitter / strip_tones); el revisor ve el borrador sin ellas.
     """
     emit = on_event or (lambda kind, detail: None)
     written = style == "text"
+    voice_tones = bool(voice_tones) and style == "voice"
+    untoned = (lambda t: strip_tones(t, any_braces=True)) if voice_tones else strip_tones
     system_message = {
         "role": "system",
         "content": build_system_message(personality, shared_context, reply_lang, history, style, auto_langs,
-                                        expressiveness=expressiveness),
+                                        expressiveness=expressiveness, voice_tones=voice_tones),
     }
     working = [system_message] + list(history)
     # Lo que cambia en cada turno va al final (ver build_system_message), con
     # el recordatorio corto del estilo y el idioma.
     extra = "\n\n".join(p for p in (turn_context(history, dynamic_context),
-                                     _turn_reminder(style, reply_lang, auto_langs)) if p)
+                                     _turn_reminder(style, reply_lang, auto_langs, voice_tones)) if p)
     for i in range(len(working) - 1, 0, -1):
         if working[i].get("role") == "user":
             working[i] = {**working[i], "content": f"{working[i].get('content', '')}\n\n{extra}"}
@@ -1345,7 +1474,7 @@ def ask_with_tools(
     # Por voz, una acotación ("(se ríe)", "*suspira*") hará pedir otra
     # respuesta: desde ahí no se suelta nada más (ver _STAGE_RE abajo).
     release = _Release(on_text, list(tool_by_name), gate=gate,
-                       hold_if=None if written else _STAGE_RE.search) if on_text else None
+                       hold_if=None if written else _STAGE_RE.search, strip=untoned) if on_text else None
 
     def ask_for_tool(needed: str, draft: str, why: str) -> bool:
         """Hacía falta `needed` y no la llamó: se le pide una vez (solo con
@@ -1478,7 +1607,7 @@ def ask_with_tools(
                 pre["result"] = None  # no se pudo: sigue como si no hubiera dicho nada
         if release:
             release.release()  # lo retenido mientras se esperaba la revisión previa
-        if not content:
+        if not untoned(content).strip():
             if release:
                 release.reset()
             empties += 1
@@ -1487,7 +1616,7 @@ def ask_with_tools(
                            + ("; la próxima, sin herramientas" if empties == 2 else ""), "text": ""})
             continue  # traspié puntual del modelo: reintenta
         empties = 0
-        written_calls = [] if final_only else _text_tool_calls(content, tool_by_name)
+        written_calls = [] if final_only else _text_tool_calls(untoned(content), tool_by_name)
         if written_calls:
             if release:
                 release.reset()
@@ -1496,7 +1625,7 @@ def ask_with_tools(
             run_tools(written_calls)
             tool_rounds += 1
             continue
-        if not final_only and nudges.get("leak", 0) < 2 and _leaked_tool_call(content, tool_by_name):
+        if not final_only and nudges.get("leak", 0) < 2 and _leaked_tool_call(untoned(content), tool_by_name):
             if release:
                 release.reset()
             nudges["leak"] = nudges.get("leak", 0) + 1
@@ -1519,8 +1648,8 @@ def ask_with_tools(
         if reviews < MAX_REVIEWS and not skip_review:
             reviews += 1
             t0 = time.time()
-            review = _review_draft(ollama_url, model, keep_alive, tools, history, tool_results, content, assistant_name,
-                                   style)
+            review = _review_draft(ollama_url, model, keep_alive, tools, history, tool_results, untoned(content),
+                                   assistant_name, style)
             if review:
                 emit("review", {**review, "seconds": round(time.time() - t0, 2)})
         elif skip_review:

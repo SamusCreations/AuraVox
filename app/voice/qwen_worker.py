@@ -25,9 +25,11 @@ el promedio sobre todo ese audio en vez de sobre los ~20 s de referencia.
 
 Velocidad (RTX 4080 SUPER, 0.6B): sin más, 0,65× tiempo real con la GPU al
 10-40 %: el modelo hace cientos de pasadas chicas por cuadro y Python no
-alcanza a alimentar la GPU. Con `compile`, CUDA graphs (qwen_graph.py):
-3,6× tiempo real y 0,6 s de preparación. Si la captura falla se usa
-torch.compile (1,9×, pero tarda 1,5-4 min en prepararse).
+alcanza a alimentar la GPU. Con `compile`, CUDA graphs (qwen_graph.py) con
+los pasos fusionados por torch.compile antes de capturarlos: ~6,4× tiempo
+real (1.7B: ~5×) y ~15 s de preparación (AURAVOX_QWEN_FUSE=0: sin fusionar,
+3,6× y 0,6 s). Si la captura falla se usa torch.compile (1,9×, pero tarda
+1,5-4 min en prepararse).
 """
 import json
 import os
@@ -97,12 +99,15 @@ def _load(model_dir: str, compile_model: bool = False, warmup_voice: dict = None
 
 
 def _accelerate() -> str:
-    """CUDA graphs; si no se puede, torch.compile; "none" si tampoco."""
+    """CUDA graphs (with fused kernels if torch.compile works, see
+    qwen_graph.py; AURAVOX_QWEN_FUSE=0 turns that off); if not, torch.compile;
+    "none" if neither."""
     try:
         import qwen_graph
 
-        qwen_graph.install(_state["model"])
-        return "cuda_graph"
+        fuse = os.environ.get("AURAVOX_QWEN_FUSE", "1") != "0"
+        generator = qwen_graph.install(_state["model"], fuse=fuse)
+        return "cuda_graph+fused" if generator.fused else "cuda_graph"
     except Exception:  # noqa: BLE001
         traceback.print_exc()
         print("(could not capture CUDA graphs; trying torch.compile)", file=sys.stderr)
@@ -214,14 +219,38 @@ def _generate(text: str, language: str, voice: dict, max_new_tokens: int = 1024)
         text=text, language=language, voice_clone_prompt=_prompt(voice), max_new_tokens=max_new_tokens)
 
 
+def _max_seconds(text: str) -> float:
+    """Longest a sentence can sound when said slowly: ~6 letters per second
+    (CJK characters count as 3) plus a margin. Normal speech is ~10-15."""
+    units = sum(3 if ord(ch) >= 0x2E80 else 1 for ch in text if not ch.isspace())
+    return 1.5 + units / 6.0
+
+
 def _synth(req: dict) -> dict:
     loaded = _load(req["model_dir"], bool(req.get("compile")), req.get("voice"))
     t0 = time.time()
-    wavs, sr = _generate(req["text"], req.get("language") or "Auto", req["voice"],
-                         int(req.get("max_new_tokens") or 1024))
+    text, voice = req["text"], req["voice"]
+    # Run-on guard: now and then (more with a very short sentence and a
+    # marked style) the model doesn't stop at the end of the text and keeps
+    # babbling (seen: "¡Qué suerte, Samuel!" excited → 6.9 s, ~4.5 s of
+    # gibberish). Generation is capped a bit past what the text can last;
+    # past that it is sampled again, the last time without the style.
+    limit = _max_seconds(text)
+    cap = min(int(req.get("max_new_tokens") or 1024), int(limit * 1.3 * 13) + 8)
+    attempts = [voice, voice] + ([{**voice, "instruct": None}] if voice.get("instruct") else [])
+    best = None
+    for n, attempt in enumerate(attempts):
+        wavs, sr = _generate(text, req.get("language") or "Auto", attempt, cap)
+        audio = len(wavs[0]) / sr
+        if best is None or audio < best[1]:
+            best = (wavs[0], audio)
+        if audio <= limit:
+            break
+        print(f"run-on audio ({audio:.1f}s, limit {limit:.1f}s for {len(text)} chars), "
+              f"{'retrying' if n + 1 < len(attempts) else 'keeping the shortest'}", file=sys.stderr, flush=True)
     seconds = time.time() - t0
-    sf.write(req["out"], wavs[0], sr)
-    return {"seconds": round(seconds, 2), "audio_seconds": round(len(wavs[0]) / sr, 2), "sr": sr,
+    sf.write(req["out"], best[0], sr)
+    return {"seconds": round(seconds, 2), "audio_seconds": round(best[1], 2), "sr": sr,
             "load_seconds": loaded.get("seconds", 0.0), "accel": _state["accel"]}
 
 

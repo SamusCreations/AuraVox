@@ -189,6 +189,14 @@ def is_qwen(code) -> bool:
     return is_custom(code) or is_preset(code)
 
 
+def supports_tone(code) -> bool:
+    """Can this voice act out a tone or emotion per sentence (Qwen3-TTS
+    `instruct`, see an assistant's `voice_emotion`)? Only the built-in
+    speakers of the 1.7B CustomVoice model: the 0.6B one ignores the
+    instruction and cloned voices (Base model) don't follow it (measured)."""
+    return is_preset(code) and load()["qwen_tts"]["model"] == "1.7B"
+
+
 def preset_voices() -> list:
     return [{**s, "code": PRESET_PREFIX + s["id"]} for s in QWEN_SPEAKERS]
 

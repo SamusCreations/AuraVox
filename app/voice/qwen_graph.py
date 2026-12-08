@@ -14,10 +14,33 @@ model; only the step-by-step loop changes.
 
 Requires CUDA and transformers 5's StaticCache. Anything unexpected raises
 from `install` and the worker falls back to torch.compile.
+
+Kernel fusion (`fuse=True`): the graphs alone leave the GPU, not Python,
+as the limit. Profiled on an RTX 4080 SUPER (0.6B): one frame was ~5600
+tiny kernels in the code predictor (10.7 ms) plus the talker step (5.9 ms),
+mostly elementwise ops of RMSNorm/RoPE/casts that each cost a launch. The
+transformer stacks of both graphs are compiled with torch.compile (Inductor,
+static shapes, no cudagraphs of its own) before capture, so the graph
+replays fused kernels: 6.3 + 4.0 ms per frame, ~4x -> ~7x real time. Only
+the fixed-shape steps are compiled; the prefill (a different length every
+sentence) runs the plain model, so nothing recompiles per sentence. The
+first compile takes about a minute (Triton + Inductor, cached on disk for
+the next start); if it fails the graphs are captured without it.
 """
 import types
 
 import torch
+
+
+def _compiled(module):
+    """`module` compiled for fixed shapes, or None if torch.compile isn't usable."""
+    try:
+        import torch._dynamo
+
+        torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 32)
+        return torch.compile(module, dynamic=False, fullgraph=False)
+    except Exception:  # noqa: BLE001 — sin Triton/Inductor: grafos sin fusión
+        return None
 
 
 def _sample(logits, do_sample, top_k, top_p, temperature):
@@ -61,10 +84,15 @@ class _Predictor:
     the first code. All of it (sampling included) is one graph: positions and
     shapes never change."""
 
-    def __init__(self, talker, sampling: dict):
+    def __init__(self, talker, sampling: dict, fuse: bool = False):
         from transformers import StaticCache
 
         self.net = talker.code_predictor
+        # The decoder stack alone (same for every step); embeddings and heads
+        # (one per code) stay outside so a single compiled graph serves all 15.
+        compiled = _compiled(self.net.model) if fuse else None
+        self.stack = self.net.model if compiled is None else compiled
+        self.fused = self.stack is not self.net.model
         self.first_embed = talker.get_input_embeddings()
         self.steps = talker.config.num_code_groups - 1
         self.sampling = sampling
@@ -87,24 +115,28 @@ class _Predictor:
         # Layers look up their mask by attention type when given a dict.
         return {"full_attention": mask, "sliding_attention": mask}
 
+    def _logits(self, inputs_embeds, head: int, mask, positions):
+        """What Qwen3TTSTalkerCodePredictorModelForConditionalGeneration.forward
+        does for code `head`, with the decoder stack possibly compiled."""
+        hidden = self.stack(inputs_embeds=self.net.small_to_mtp_projection(inputs_embeds), past_key_values=self.cache,
+                            use_cache=True, attention_mask=self._masks(mask), cache_position=positions).last_hidden_state
+        return self.net.lm_head[head](hidden[:, -1, :])
+
     def body(self):
         self.cache.reset()
         last_embed = self.first_embed(self.first_buf)
-        out = self.net.forward(
-            inputs_embeds=torch.cat((self.hidden_buf, last_embed), dim=1), past_key_values=self.cache, use_cache=True,
-            attention_mask=self._masks(self.prefill_mask), cache_position=self.positions[:2])
+        embeds = self.net.get_input_embeddings()
+        logits = self._logits(torch.cat((self.hidden_buf, last_embed), dim=1), 0, self.prefill_mask,
+                              self.positions[:2])
         tokens = []
         for i in range(self.steps):
-            token = _sample(out.logits[:, -1, :], **self.sampling)
+            token = _sample(logits, **self.sampling)
             tokens.append(token)
             if i == self.steps - 1:
                 break
-            out = self.net.forward(
-                input_ids=token, past_key_values=self.cache, use_cache=True, generation_steps=out.generation_steps,
-                attention_mask=self._masks(self.step_masks[i]), cache_position=self.positions[2 + i:3 + i])
+            logits = self._logits(embeds[i](token), i + 1, self.step_masks[i], self.positions[2 + i:3 + i])
         codes = torch.cat(tokens, dim=-1)
         self.codes_out.copy_(codes)
-        embeds = self.net.get_input_embeddings()
         total = last_embed
         for i in range(self.steps):
             total = total + embeds[i](codes[..., i:i + 1])
@@ -134,10 +166,15 @@ class _TalkerStep:
     """One talker decode step, with a position that changes every frame: it
     lives in buffers that are written before each replay."""
 
-    def __init__(self, talker, max_len: int):
+    def __init__(self, talker, max_len: int, fuse: bool = False):
         from transformers import StaticCache
 
         self.net = talker.model
+        # Only this one-token step is compiled: the prefill keeps the plain
+        # model (its length changes every sentence).
+        compiled = _compiled(self.net) if fuse else None
+        self.fn = self.net if compiled is None else compiled
+        self.fused = self.fn is not self.net
         self.max_len = max_len
         device, dtype = talker.device, talker.dtype
         hidden = talker.config.hidden_size
@@ -151,8 +188,8 @@ class _TalkerStep:
         self.graph = None
 
     def body(self):
-        out = self.net(inputs_embeds=self.in_buf, attention_mask=self.mask, position_ids=self.position_ids,
-                       past_key_values=self.cache, cache_position=self.cache_position, use_cache=True)
+        out = self.fn(inputs_embeds=self.in_buf, attention_mask=self.mask, position_ids=self.position_ids,
+                      past_key_values=self.cache, cache_position=self.cache_position, use_cache=True)
         self.out_buf.copy_(out.last_hidden_state)
 
     def _init_cache(self):
@@ -197,13 +234,17 @@ class _TalkerStep:
 class GraphGenerator:
     """Drop-in for `talker.generate` in Qwen3TTSForConditionalGeneration.generate."""
 
-    def __init__(self, talker, max_seq_len: int, sampling: dict):
+    def __init__(self, talker, max_seq_len: int, sampling: dict, fuse: bool = False):
         self.talker = talker
         self.original = talker.generate
         self.max_seq_len = max_seq_len
         self.sampling = sampling
-        self.predictor = _Predictor(talker, sampling)
-        self.step = _TalkerStep(talker, max_seq_len)
+        self.predictor = _Predictor(talker, sampling, fuse)
+        self.step = _TalkerStep(talker, max_seq_len, fuse)
+
+    @property
+    def fused(self) -> bool:
+        return self.predictor.fused and self.step.fused
 
     @torch.inference_mode()
     def capture(self):
@@ -226,6 +267,7 @@ class GraphGenerator:
         talker = self.talker
         eos = kw["eos_token_id"]
         max_new = int(kw.get("max_new_tokens") or 2048)
+        min_new = int(kw.get("min_new_tokens") or 0)
         penalty = float(kw.get("repetition_penalty") or 1.0)
         sampling = {"do_sample": bool(kw.get("do_sample", True)), "top_k": kw.get("top_k", 50),
                     "top_p": kw.get("top_p", 1.0), "temperature": kw.get("temperature", 0.9)}
@@ -243,17 +285,20 @@ class GraphGenerator:
         hidden = out.past_hidden
         delta = int(talker.rope_deltas.reshape(-1)[0])
         placeholder = torch.zeros(1, 1, 1, device=inputs_embeds.device)
-        frames, seen = [], []
+        frames = []
+        # Codes already used, as a mask on the GPU (was a Python list turned
+        # into a tensor + unique() every frame: a transfer and a sync each).
+        seen = torch.zeros(1, logits.shape[-1], dtype=torch.bool, device=logits.device)
         for step in range(max_new):
-            if penalty != 1.0 and seen:
-                ids = torch.tensor(seen, device=logits.device).unique()
-                score = logits[:, ids]
-                logits[:, ids] = torch.where(score < 0, score * penalty, score / penalty)
+            if penalty != 1.0 and step:
+                logits = torch.where(seen, torch.where(logits < 0, logits * penalty, logits / penalty), logits)
             if suppress.numel():
                 logits[:, suppress] = float("-inf")
+            if step < min_new:  # as HF's MinNewTokensLengthLogitsProcessor: no empty sentence
+                logits[:, eos] = float("-inf")
             first = _sample(logits, **sampling)
+            seen.scatter_(1, first, True)
             code = int(first)
-            seen.append(code)
             codes, embed_sum = self.predictor.run(hidden, first)
             frames.append(torch.cat((first, codes.clone()), dim=-1))
             if code == eos:
@@ -267,9 +312,11 @@ class GraphGenerator:
         return types.SimpleNamespace(hidden_states=items)
 
 
-def install(model, max_seq_len: int = 1536) -> GraphGenerator:
+def install(model, max_seq_len: int = 1536, fuse: bool = True) -> GraphGenerator:
     """Captures both graphs and replaces `talker.generate` on the loaded
-    Qwen3TTSModel. Raises on anything unexpected (nothing is replaced then)."""
+    Qwen3TTSModel. With `fuse`, the steps are compiled first (see the module
+    docstring); if that fails they are captured plain. Raises on anything
+    else unexpected (nothing is replaced then)."""
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA graphs need CUDA")
     from transformers import StaticCache  # noqa: F401 — fails early on old transformers
@@ -278,7 +325,21 @@ def install(model, max_seq_len: int = 1536) -> GraphGenerator:
     defaults = model.generate_defaults or {}
     sampling = {"do_sample": bool(defaults.get("subtalker_dosample", True)), "top_k": defaults.get("subtalker_top_k", 50),
                 "top_p": defaults.get("subtalker_top_p", 1.0), "temperature": defaults.get("subtalker_temperature", 0.9)}
-    generator = GraphGenerator(talker, max_seq_len, sampling)
-    generator.capture()
+    generator = None
+    if fuse:
+        try:
+            generator = GraphGenerator(talker, max_seq_len, sampling, fuse=True)
+            generator.capture()
+        except Exception as e:  # noqa: BLE001 — Triton/Inductor missing or failing: plain graphs
+            import sys
+            import traceback
+
+            traceback.print_exc()
+            print(f"(kernel fusion unavailable: {type(e).__name__}; capturing CUDA graphs without it)", file=sys.stderr)
+            generator = None
+            torch.cuda.synchronize()
+    if generator is None:
+        generator = GraphGenerator(talker, max_seq_len, sampling)
+        generator.capture()
     talker.generate = generator
     return generator

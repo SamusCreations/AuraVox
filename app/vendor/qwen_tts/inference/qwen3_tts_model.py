@@ -15,6 +15,7 @@
 # limitations under the License.
 import base64
 import io
+import os
 import urllib.request
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -623,7 +624,13 @@ class Qwen3TTSModel:
         for i, codes in enumerate(talker_codes_list):
             ref_code_list = voice_clone_prompt_dict.get("ref_code", None)
             if ref_code_list is not None and ref_code_list[i] is not None:
-                codes_for_decode.append(torch.cat([ref_code_list[i].to(codes.device), codes], dim=0))
+                # [assistant] Only the end of the reference as left context: the
+                # decoder works in chunks with 25 frames of left context anyway
+                # (chunked_decode), and decoding all ~20 s of reference again for
+                # every sentence cost ~0.1 s. QWEN_TTS_DECODE_CONTEXT=0 = all of it.
+                keep = int(os.environ.get("QWEN_TTS_DECODE_CONTEXT", "50"))
+                ref = ref_code_list[i][-keep:] if keep > 0 else ref_code_list[i]
+                codes_for_decode.append(torch.cat([ref.to(codes.device), codes], dim=0))
             else:
                 codes_for_decode.append(codes)
 
@@ -633,7 +640,7 @@ class Qwen3TTSModel:
         for i, wav in enumerate(wavs_all):
             ref_code_list = voice_clone_prompt_dict.get("ref_code", None)
             if ref_code_list is not None and ref_code_list[i] is not None:
-                ref_len = int(ref_code_list[i].shape[0])
+                ref_len = int(codes_for_decode[i].shape[0] - talker_codes_list[i].shape[0])  # [assistant] context kept
                 total_len = int(codes_for_decode[i].shape[0])
                 cut = int(ref_len / max(total_len, 1) * wav.shape[0])
                 wavs_out.append(wav[cut:])

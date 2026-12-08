@@ -223,6 +223,94 @@ CONFIG = {
 # ══════════════════════════════════════════════════════════════════════
 
 
+# Formas fijas en GPU. Con onnxruntime-gpu 1.26 (el último para CUDA 12)
+# cada convolución arma su plan de cuDNN para la forma de la entrada y solo
+# recuerda la última: cada frase de largo distinto pagaba ~100 ms extra
+# (≈150 ms por frase en vez de ≈50). Rellenando texto y latente hasta el
+# múltiplo de _BUCKET siguiente (con máscaras, como hace Supertonic con un
+# lote de frases de largos distintos) casi todas las frases de una charla
+# tienen la misma forma. En CPU no se usa: ahí rellenar sí cuesta cómputo.
+# AURAVOX_SUPERTONIC_FIXED_SHAPES=0 lo desactiva.
+_BUCKET = 160
+
+
+def _bucket(n: int) -> int:
+    return max(_BUCKET, -(-n // _BUCKET) * _BUCKET)
+
+
+class _FixedShapeEngine:
+    """Envuelve el motor de Supertonic (TTS.model) y hace lo mismo que su
+    __call__, pero con las entradas rellenadas a formas fijas (ver _BUCKET).
+    Todo lo demás (sample_rate, text_processor, sesiones...) pasa directo."""
+
+    def __init__(self, core):
+        self._core = core
+
+    def __getattr__(self, name):
+        return getattr(self._core, name)
+
+    def __call__(self, text_list, style, total_step: int = 5, speed: float = 1.05, lang=None):
+        import numpy as np
+        from supertonic.config import MAX_SPEED, MIN_SPEED
+        from supertonic.core import length_to_mask
+
+        core = self._core
+        if len(text_list) != style.ttl.shape[0] or not MIN_SPEED <= speed <= MAX_SPEED:
+            return core(text_list, style, total_step, speed, lang)  # que lo rechace con su mensaje
+
+        bsz = len(text_list)
+        text_ids, text_mask = core.text_processor(text_list, lang)
+        pad = _bucket(text_ids.shape[1]) - text_ids.shape[1]
+        text_ids = np.pad(text_ids, ((0, 0), (0, pad)))
+        text_mask = np.pad(text_mask, ((0, 0), (0, 0), (0, pad)))
+        dur, *_ = core.dp_ort.run(None, {"text_ids": text_ids, "style_dp": style.dp, "text_mask": text_mask})
+        dur = dur / speed
+        text_emb, *_ = core.text_enc_ort.run(
+            None, {"text_ids": text_ids, "style_ttl": style.ttl, "text_mask": text_mask})
+
+        # Igual que core.sample_noisy_latent, más el relleno.
+        chunk = core.base_chunk_size * core.chunk_compress_factor
+        wav_lengths = (dur * core.sample_rate).astype(np.int64)
+        latent_len = int((dur.max() * core.sample_rate + chunk - 1) / chunk)
+        padded = _bucket(latent_len)
+        latent_dim = core.ldim * core.chunk_compress_factor
+        xt = np.random.randn(bsz, latent_dim, latent_len).astype(np.float32)
+        xt = np.pad(xt, ((0, 0), (0, 0), (0, padded - latent_len)))
+        latent_mask = length_to_mask((wav_lengths + chunk - 1) // chunk, padded)
+        xt = xt * latent_mask
+
+        total = np.array([total_step] * bsz, dtype=np.float32)
+        for step in range(total_step):
+            xt, *_ = core.vector_est_ort.run(None, {
+                "noisy_latent": xt, "text_emb": text_emb, "style_ttl": style.ttl, "text_mask": text_mask,
+                "latent_mask": latent_mask, "current_step": np.array([step] * bsz, dtype=np.float32),
+                "total_step": total,
+            })
+        wav, *_ = core.vocoder_ort.run(None, {"latent": xt})
+        return wav[:, : latent_len * chunk], dur
+
+
+def trim_silence(wav, sample_rate: int, lead: float = 0.05, tail: float = 0.2, threshold: float = 0.003):
+    """Recorta el silencio que Supertonic deja antes y después de la voz
+    (medido: 0,2-0,5 s al principio y ~0,4 s al final): la primera frase
+    suena antes y las frases seguidas en el modo voz no quedan separadas
+    por casi un segundo. Deja `lead` y `tail` segundos de margen. `wav`:
+    cualquier forma con el tiempo en el último eje (el silencio de Supertonic es
+    cero exacto, así que el umbral bajo no corta el arranque de una consonante)."""
+    import numpy as np
+
+    arr = np.asarray(wav)
+    if not arr.size:
+        return wav
+    level = np.abs(arr).reshape(-1, arr.shape[-1]).max(axis=0)
+    loud = np.flatnonzero(level > threshold)
+    if not len(loud):
+        return wav
+    start = max(0, int(loud[0]) - int(lead * sample_rate))
+    end = min(arr.shape[-1], int(loud[-1]) + int(tail * sample_rate))
+    return arr[..., start:end]
+
+
 def create_tts(cfg: dict = None):
     """Crea el modelo Supertonic en GPU si se puede (ver cuda_setup) y
     devuelve (modelo, dispositivo, motivo). Supertonic trae la CPU fija en
@@ -236,6 +324,15 @@ def create_tts(cfg: dict = None):
     device = cuda_setup.session_device(sessions)
     if device == "CPU" and "CUDAExecutionProvider" in providers:
         reason = "CPU: onnxruntime could not initialize CUDA (check messages above)"
+    if device == "GPU" and os.environ.get("AURAVOX_SUPERTONIC_FIXED_SHAPES", "1") != "0":
+        model.model = _FixedShapeEngine(model.model)
+        # La primera síntesis con cada forma arma los planes de cuDNN
+        # (~300 ms): mejor aquí que en la primera frase de una respuesta.
+        try:
+            model.synthesize(text="Hola.", voice_style=model.get_voice_style(CONFIG["voice"]),
+                             total_steps=cfg["total_steps"], lang="es")
+        except Exception as e:  # noqa: BLE001 — sin calentar, solo la primera frase tarda más
+            print(f"(Supertonic warm-up skipped: {e})")
     return model, device, reason
 
 
@@ -319,6 +416,7 @@ class JarvisVoice:
                 lang=lang,
             )
             dur = time.time() - t0
+        wav = trim_silence(wav, model.sample_rate)
         model.save_audio(wav, out_path)
         audio_seg = wav.shape[-1] / 44100
         rtf = dur / audio_seg if audio_seg else 0.0
