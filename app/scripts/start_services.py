@@ -140,10 +140,31 @@ def ensure_comfyui() -> None:
         say(f"could not start ComfyUI: {e}")
 
 
+def ensure_llama_cpp() -> None:
+    """With llama.cpp as the local LLM engine, start llama-server now (it
+    loads models on demand, like Ollama)."""
+    from app.core import llama_cpp
+
+    if not llama_cpp.active():
+        return
+    if not llama_cpp.installed_build():
+        say("llama.cpp is the LLM engine but it is not installed (Settings → Models); using Ollama meanwhile")
+        return
+    if llama_cpp.running():
+        say("llama-server is already running")
+        return
+    if DRY_RUN:
+        say("would start llama-server")
+        return
+    err = llama_cpp.ensure_running()
+    say(f"could not start llama-server: {err}" if err else
+        f"llama-server {llama_cpp.installed_build()} is ready on port {llama_cpp.settings()['port']}")
+
+
 def main() -> int:
     if os.environ.get("AURAVOX_NO_AUTOSTART") == "1":
         return 0
-    for step in (ensure_ollama, ensure_comfyui):
+    for step in (ensure_ollama, ensure_llama_cpp, ensure_comfyui):
         try:
             step()
         except Exception as e:  # noqa: BLE001 — AuraVox has to start anyway

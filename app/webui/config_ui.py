@@ -59,7 +59,7 @@ server_log.install()
 from app import paths
 from app.core import assistant_common
 from app.core import config_store as store
-from app.core import llm_remote, hf_hub, secrets_store
+from app.core import llm_remote, llama_cpp, hf_hub, secrets_store
 from app.core import phrases
 from app.voice import wake_word_utils as ww
 from app.webui import chat_runtime, chat_store, dev_reload, file_store, i18n, model_updates, network, ollama_update
@@ -490,6 +490,8 @@ def model_memory() -> dict:
     saved = _record_loaded(loaded)
     ctx = saved.get("ctx") or DEFAULT_CTX
     loaded_names = {m.get("name") or m.get("model") for m in loaded}
+    if llama_cpp.active():
+        loaded_names |= set(llama_cpp.loaded())  # the chat models live in llama-server
     out = {}
     for m in tags:
         name = m.get("name") or m.get("model")
@@ -695,6 +697,22 @@ def models_api(method: str, path: str, data: dict, query: dict):
                 out = llm_remote.save(data.get("providers") or [])
                 server_log.log("models", f"remote LLM providers saved: {', '.join(p['id'] for p in out) or 'none'}")
                 return {"providers": out, "models": list_models()}
+        if path == "/api/llm/engine":
+            # Local LLM engine: Ollama (default) or llama.cpp (llama-server)
+            # running the same Ollama GGUF files (see app/core/llama_cpp.py).
+            if method == "PUT":
+                before = llama_cpp.settings()
+                after = llama_cpp.save_settings(data)
+                if after != before:
+                    server_log.log("models", f"local LLM engine: {after['engine']} (llama.cpp ctx {after['ctx']} × "
+                                             f"{after['parallel']}, KV {after['kv_type']}, port {after['port']})")
+                if after["engine"] == "llamacpp" and llama_cpp.installed_build():
+                    threading.Thread(target=llama_cpp.ensure_running, name="llamacpp-start", daemon=True).start()
+            return llama_cpp.status()
+        if method == "POST" and path == "/api/llm/engine/install":
+            return llama_cpp.install()
+        if method == "GET" and path == "/api/llm/engine/version":
+            return llama_cpp.version()
         if method == "POST" and path == "/api/llm/models":
             return {"models": llm_remote.list_provider_models(data)}
         if method == "POST" and path == "/api/llm/test":
@@ -2679,6 +2697,8 @@ def main():
         network.stop()
         server.server_close()
         chat_runtime.unload()
+        if not dev_reload.is_child():
+            dev_reload._stop_engines()  # without hot reload nobody else stops llama-server
     print("Web interface closed.")
 
 

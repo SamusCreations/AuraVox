@@ -221,14 +221,34 @@ def _ollama():
         return "http://127.0.0.1:11434"
 
 
-def _ollama_loaded() -> list:
+def _llama_cpp():
+    """llama.cpp module when it is the local LLM engine (it then holds the
+    chat models in VRAM instead of Ollama), else None."""
     try:
-        return [m["name"] for m in requests.get(_ollama() + "/api/ps", timeout=4).json().get("models", [])]
+        from app.core import llama_cpp
+
+        return llama_cpp if llama_cpp.active() else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _ollama_loaded() -> list:
+    names = []
+    lc = _llama_cpp()
+    if lc:
+        names += lc.loaded()
+    try:
+        return names + [m["name"] for m in requests.get(_ollama() + "/api/ps", timeout=4).json().get("models", [])
+                        if m["name"] not in names]
     except (requests.exceptions.RequestException, ValueError, KeyError):
-        return []
+        return names
 
 
 def _ollama_unload(model: str):
+    lc = _llama_cpp()
+    if lc and model in lc.loaded():
+        lc.unload(model)
+        return
     base = _ollama()
     try:
         r = requests.post(base + "/api/generate", json={"model": model, "keep_alive": 0}, timeout=15)
@@ -247,6 +267,10 @@ def _keep_alive():
 
 
 def _ollama_load(model: str):
+    lc = _llama_cpp()
+    if lc and lc.ensure_running() is None and lc.runnable(model):
+        lc.load(model)
+        return
     base = _ollama()
     try:
         r = requests.post(base + "/api/generate", json={"model": model, "keep_alive": _keep_alive()}, timeout=120)

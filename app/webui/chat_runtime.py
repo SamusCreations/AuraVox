@@ -396,7 +396,7 @@ def _log_event(label: str):
         if kind == "round":
             load = f", {d['load_seconds']:.1f}s loading model" if d["load_seconds"] >= 0.5 else ""
             prompt = f", {d['prompt_seconds']:.1f}s prompt eval" if d.get("prompt_seconds", 0) >= 0.3 else ""
-            who = "API" if d.get("remote") else "Ollama"
+            who = "API" if d.get("remote") else d.get("engine") or "Ollama"
             log("chat", f"{label}: {who} round {d['n']} in {d['seconds']:.1f}s{load}{prompt} ({d['tokens'] or 0} tokens)")
             if not d.get("remote"):
                 _warn_if_gpu_full(label, d["seconds"] - d["load_seconds"], d["tokens"])

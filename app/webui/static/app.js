@@ -2198,7 +2198,7 @@ function renderShared() {
           ${secHead(catMap.models)}
           <section class="card" id="ollama-card"></section>
           <section class="card" id="models-card"></section>
-          ${admin ? '<section class="card" id="providers-card"></section>' : ""}
+          ${admin ? '<section class="card" id="engine-card"></section><section class="card" id="providers-card"></section>' : ""}
         </div>
 
         ${admin ? `
@@ -2262,6 +2262,7 @@ function renderShared() {
   renderOllamaCard();
   loadOllamaUpdate().then((st) => { if (OLLAMA_BUSY.includes(st?.state)) pollOllamaUpdate(); });
   renderModelsCard();
+  renderEngineCard();
   renderProvidersCard();
   loadUpdates();
   mountFeatureCards("settings");

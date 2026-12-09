@@ -3799,6 +3799,145 @@ function mountHfBox(card) {
 }
 
 
+// ── Motor de IA local: Ollama o llama.cpp (Ajustes → Modelos de IA) ────
+// Con llama.cpp, llama-server corre los mismos archivos GGUF que descargó
+// Ollama (Ollama sigue listando, descargando y borrando modelos); solo
+// cambia quién genera las respuestas (ver app/core/llama_cpp.py).
+const ENG = { st: null, timer: null, busy: false, latest: undefined };
+
+async function loadEngine() {
+  try {
+    ENG.st = await api("GET", "/api/llm/engine");
+  } catch {
+    ENG.st = ENG.st || { error: "offline" };
+  }
+  renderEngineCard();
+  if (ENG.st?.install?.state === "running") pollEngine();
+}
+
+function pollEngine() {
+  clearTimeout(ENG.timer);
+  ENG.timer = setTimeout(async () => {
+    const before = ENG.st?.install?.state;
+    await loadEngine();
+    const now = ENG.st?.install?.state;
+    if (before === "running" && now === "done") toast(t("eng.installed_ok", { v: ENG.st.installed }), "ok", 6000);
+    else if (before === "running" && now === "error") toast(t("eng.install_failed", { error: ENG.st.install.error }), "error", 8000);
+  }, 1200);
+}
+
+function renderEngineCard() {
+  const box = $("#engine-card");
+  if (!box) return;
+  if (!isAdmin()) { box.hidden = true; return; }
+  if (!ENG.st) {
+    box.innerHTML = `<div class="card-head"><div><h2>${esc(t("eng.title"))}</h2></div></div><p class="note">…</p>`;
+    loadEngine();
+    return;
+  }
+  const st = ENG.st;
+  const s = st.settings || {};
+  const inst = st.install || {};
+  const installing = inst.state === "running";
+  const radio = (id) => `
+    <label class="radio-card ${s.engine === id ? "selected" : ""}">
+      <input type="radio" name="llm-engine" value="${id}" ${s.engine === id ? "checked" : ""} ${ENG.busy ? "disabled" : ""}>
+      <strong>${esc(t(`eng.${id}`))}</strong><small>${esc(t(`eng.${id}_help`))}</small>
+    </label>`;
+  let status = "";
+  if (installing) {
+    const pct = inst.total ? Math.round((inst.done / inst.total) * 100) : 0;
+    status = `<div class="ollama-progress"><p>${esc(t("eng.downloading", { v: inst.build || "…", done: fmtSize(inst.done) || "0 MB", total: fmtSize(inst.total) || "…", pct }))}</p>
+      <div class="progress"><div style="width:${inst.total ? pct : 100}%" class="${inst.total ? "" : "indeterminate"}"></div></div></div>`;
+  } else if (!st.installed) {
+    status = `<div class="callout ${s.engine === "llamacpp" ? "warn" : ""}"><div>${esc(t("eng.not_installed"))}</div></div>
+      <button class="btn btn-primary" type="button" data-eng="install">${esc(t("eng.install"))}</button>`;
+  } else {
+    const latest = ENG.latest && ENG.latest !== st.installed
+      ? `<button class="btn btn-sm" type="button" data-eng="install">${esc(t("eng.update", { v: ENG.latest }))}</button>` : "";
+    const run = s.engine !== "llamacpp" ? "" : st.running
+      ? `<span class="badge good">${esc(t("eng.running", { port: s.port }))}</span>`
+      : `<span class="badge bad">${esc(t("eng.stopped"))}</span>`;
+    const loaded = st.loaded?.length ? `<div class="mm-meta">${esc(t("eng.loaded", { models: st.loaded.join(", ") }))}</div>` : "";
+    status = `<div class="ollama-row"><div class="ollama-ver"><strong>${esc(t("eng.version", { v: st.installed }))}</strong> ${run}</div>
+        <span>${latest}${ENG.latest === undefined ? `<button class="btn btn-sm" type="button" data-eng="check">${esc(t("eng.check"))}</button>` : ""}</span></div>
+      ${loaded}
+      ${st.error && s.engine === "llamacpp" && !st.running ? `<div class="callout warn"><div>${esc(t("eng.error", { error: st.error }))}</div></div>` : ""}`;
+  }
+  if (inst.state === "error" && !installing) status += `<div class="callout warn"><div>${esc(t("eng.install_failed", { error: inst.error }))}</div></div>`;
+  const kv = ["q8_0", "f16", "q4_0"];
+  box.innerHTML = `
+    <div class="card-head"><div><h2>${esc(t("eng.title"))}</h2><p>${esc(t("eng.sub"))}</p></div></div>
+    <div class="radio-cards" id="engine-choice">${radio("ollama")}${radio("llamacpp")}</div>
+    ${status}
+    <details class="subtle eng-adv" ${ENG.adv ? "open" : ""}>
+      <summary>${esc(t("eng.advanced"))}</summary>
+      <div class="grid-2">
+        <div class="field"><label for="eng-ctx">${esc(t("eng.ctx"))}</label>
+          <input id="eng-ctx" class="text-input" type="number" min="2048" max="262144" step="1024" value="${esc(s.ctx)}"><small>${esc(t("eng.ctx_help"))}</small></div>
+        <div class="field"><label for="eng-par">${esc(t("eng.parallel"))}</label>
+          <input id="eng-par" class="text-input" type="number" min="1" max="8" value="${esc(s.parallel)}"><small>${esc(t("eng.parallel_help"))}</small></div>
+        <div class="field"><label for="eng-kv">${esc(t("eng.kv"))}</label>
+          <select id="eng-kv">${kv.map((k) => `<option value="${k}" ${s.kv_type === k ? "selected" : ""}>${k}</option>`).join("")}</select></div>
+        <div class="field"><label for="eng-port">${esc(t("eng.port"))}</label>
+          <input id="eng-port" class="text-input" type="number" min="1024" max="65535" value="${esc(s.port)}"></div>
+      </div>
+      <label class="switch"><input type="checkbox" id="eng-draft" ${s.draft !== false ? "checked" : ""}><span class="track"></span>${esc(t("eng.draft"))}</label>
+      <small class="note">${esc(t("eng.draft_help"))}</small>
+      <div class="field"><label for="eng-extra">${esc(t("eng.extra"))}</label>
+        <input id="eng-extra" class="text-input" value="${esc(s.extra_args || "")}" spellcheck="false" autocomplete="off" placeholder="--swa-full"><small>${esc(t("eng.extra_help"))}</small></div>
+      <button class="btn btn-sm" type="button" data-eng="save-adv" ${ENG.busy ? "disabled" : ""}>${esc(t("eng.apply"))}</button>
+    </details>
+    <small class="note">${esc(t("eng.note"))}</small>`;
+  box.onclick = onEngineClick;
+  box.onchange = (e) => { if (e.target.name === "llm-engine") engineSave({ engine: e.target.value }); };
+  box.ontoggle = (e) => { if (e.target.matches?.("details.eng-adv")) ENG.adv = e.target.open; };
+}
+
+async function engineSave(changes) {
+  ENG.busy = true;
+  renderEngineCard();
+  try {
+    ENG.st = await api("PUT", "/api/llm/engine", changes);
+    if (changes.engine) toast(t(changes.engine === "llamacpp" ? "eng.now_llamacpp" : "eng.now_ollama"), "ok");
+    else toast(t("eng.applied"), "ok");
+  } catch (err) {
+    toast(err.message, "error", 7000);
+  }
+  ENG.busy = false;
+  renderEngineCard();
+  if (ENG.st?.settings?.engine === "llamacpp" && ENG.st.installed && !ENG.st.running) setTimeout(loadEngine, 3000);
+}
+
+async function onEngineClick(e) {
+  const act = e.target.closest("[data-eng]")?.dataset.eng;
+  if (act === "install") {
+    try {
+      ENG.st = { ...ENG.st, install: await api("POST", "/api/llm/engine/install", {}) };
+    } catch (err) {
+      toast(err.message, "error", 7000);
+      return;
+    }
+    ENG.latest = undefined;
+    renderEngineCard();
+    pollEngine();
+  } else if (act === "check") {
+    e.target.disabled = true;
+    try {
+      ENG.latest = (await api("GET", "/api/llm/engine/version")).latest || null;
+    } catch {
+      ENG.latest = null;
+    }
+    if (ENG.latest && ENG.latest === ENG.st.installed) toast(t("eng.up_to_date"), "ok");
+    renderEngineCard();
+  } else if (act === "save-adv") {
+    engineSave({
+      ctx: +$("#eng-ctx").value, parallel: +$("#eng-par").value, kv_type: $("#eng-kv").value,
+      port: +$("#eng-port").value, extra_args: $("#eng-extra").value.trim(), draft: $("#eng-draft").checked,
+    });
+  }
+}
+
 // ── Proveedores de IA por API (Ajustes → Modelos de IA) ────────────────
 // Opcionales: compatibles con OpenAI (/v1: OpenAI, OpenRouter, LM Studio,
 // llama-server…), Anthropic y Gemini. La clave se guarda cifrada en la PC

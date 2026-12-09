@@ -13,6 +13,7 @@ models loaded, it unloads everything Ollama reports in /api/ps right now.
 Run: extras\free_ollama_memory.bat (or "python app/scripts/free_ollama_memory.py").
 Requires Ollama to be running.
 """
+import os
 import sys
 import time
 
@@ -42,7 +43,22 @@ def unload(model_name: str) -> bool:
         return False
 
 
+def free_llama_cpp() -> None:
+    """llama.cpp engine (if it is running): stop llama-server, which frees
+    every model it had loaded."""
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+    try:
+        from app.core import llama_cpp
+    except Exception:  # noqa: BLE001
+        return
+    if llama_cpp.running():
+        names = llama_cpp.loaded()
+        llama_cpp.stop()
+        print(f"Stopped llama-server (llama.cpp engine){': freed ' + ', '.join(names) if names else ''}.\n")
+
+
 def main():
+    free_llama_cpp()
     print("Checking which models Ollama currently has loaded in memory...\n")
     try:
         models = loaded_models()

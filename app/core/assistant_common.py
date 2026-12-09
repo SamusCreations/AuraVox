@@ -1585,6 +1585,7 @@ def ask_with_tools(
             "prompt_seconds": round((data.get("prompt_eval_duration") or 0) / 1e9, 2),
             "stream": bool(release),
             "remote": llm_remote.is_remote(model),
+            "engine": data.get("engine"),  # "llama.cpp" when it answered instead of Ollama
         })
 
         tool_calls = None if final_only else message.get("tool_calls")

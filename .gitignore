@@ -66,3 +66,7 @@ __pycache__/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# llama.cpp engine settings and generated presets
+config/llm_backend.json
+config/llama_server_models.ini

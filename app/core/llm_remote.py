@@ -525,14 +525,20 @@ def _parse_gemini(data, fmt):
 _PARSERS = {"openai": _parse_openai, "anthropic": _parse_anthropic, "gemini": _parse_gemini}
 
 
-def _final(text, calls, tokens, t0, fmt) -> dict:
+def _final(text, calls, tokens, t0, fmt, local=None, timings=None) -> dict:
     if fmt:
         text = _extract_json(text)
     msg = {"role": "assistant", "content": text}
     if calls:
         msg["tool_calls"] = _ollama_calls(calls)
-    return {"message": msg, "done": True, "eval_count": tokens or 0,
-            "total_duration": int((time.time() - t0) * 1e9), "remote": True}
+    out = {"message": msg, "done": True, "eval_count": tokens or 0,
+           "total_duration": int((time.time() - t0) * 1e9), "remote": not local}
+    if local:
+        # Local engine other than Ollama (llama.cpp): its own timings.
+        from app.core import llama_cpp
+
+        out.update(llama_cpp.timings_to_ollama(timings), engine=local)
+    return out
 
 
 class _Response:
@@ -576,6 +582,8 @@ class _Response:
 def _sse(r):
     """(event, data dict) from a Server-Sent Events response."""
     event = None
+    # SSE is UTF-8; without a charset in Content-Type requests would decode it as Latin-1.
+    r.encoding = "utf-8"
     for raw in r.iter_lines(decode_unicode=True):
         if raw is None:
             continue
@@ -595,11 +603,12 @@ def _sse(r):
                 continue
 
 
-def _stream_lines(kind, r, t0):
+def _stream_lines(kind, r, t0, local=None):
     """Provider SSE → Ollama NDJSON lines (content pieces, then a final
     chunk with the tool calls and done: true)."""
     calls, tokens = {}, 0
     order = []
+    timings = {}
 
     def piece(text):
         return json.dumps({"message": {"role": "assistant", "content": text}, "done": False}).encode()
@@ -612,6 +621,8 @@ def _stream_lines(kind, r, t0):
                     return
                 if d.get("usage"):
                     tokens = d["usage"].get("completion_tokens") or tokens
+                if d.get("timings"):
+                    timings = d["timings"]
                 for ch in d.get("choices") or []:
                     delta = ch.get("delta") or {}
                     if delta.get("content"):
@@ -658,7 +669,7 @@ def _stream_lines(kind, r, t0):
     except requests.exceptions.RequestException as e:
         yield json.dumps({"error": str(e)}).encode()
         return
-    final = _final("", [calls[i] for i in order], tokens, t0, None)
+    final = _final("", [calls[i] for i in order], tokens, t0, None, local, timings)
     final["message"]["content"] = ""
     yield json.dumps(final).encode()
 
@@ -669,11 +680,63 @@ def post(url, json=None, stream=False, timeout=120, **kw):  # noqa: A002 — mir
     body = json or {}
     model = body.get("model")
     if not is_remote(model):
+        if _is_ollama_llm(url):
+            r = _local_engine(body, stream, timeout)
+            if r is not None:
+                return r
         return requests.post(url, json=body, stream=stream, timeout=timeout, **kw)
     if not body.get("messages"):
         # keep_alive: 0 / preload requests: nothing to do for remote models.
         return _Response(data={"message": {"role": "assistant", "content": ""}, "done": True})
     return chat(body, stream=bool(body.get("stream") and stream), timeout=timeout)
+
+
+def _is_ollama_llm(url) -> bool:
+    return isinstance(url, str) and url.rstrip("/").endswith(("/api/chat", "/api/generate"))
+
+
+_fallback_logged = {}
+
+
+def _fallback(model, why) -> None:
+    """llama.cpp couldn't answer: Ollama does (logged once per reason)."""
+    key = (model, why)
+    if key not in _fallback_logged:
+        _fallback_logged[key] = True
+        from app.core import llama_cpp
+
+        llama_cpp.log(f"{model}: answered by Ollama instead ({why})", "warn")
+
+
+def _local_engine(body, stream, timeout):
+    """The request answered by llama.cpp when it is the local engine, or
+    None to send it to Ollama as always."""
+    from app.core import llama_cpp
+
+    if not llama_cpp.active():
+        return None
+    model = body.get("model")
+    if not body.get("messages"):
+        # Preload (keep_alive > 0 / -1) or unload (keep_alive 0), as with Ollama.
+        if body.get("keep_alive") in (0, "0", "0s", "0m"):
+            llama_cpp.unload(model)
+            return None  # Ollama unloads it too, in case it answered a fallback
+        if llama_cpp.ensure_running() is None and llama_cpp.runnable(model):
+            llama_cpp.load(model)
+        return _Response(data={"model": model, "message": {"role": "assistant", "content": ""}, "done": True})
+    err = llama_cpp.ensure_running()
+    if err:
+        _fallback(model, err)
+        return None
+    if not llama_cpp.runnable(model):
+        _fallback(model, "no GGUF file llama.cpp can load")
+        return None
+    r = chat(body, stream=bool(body.get("stream") and stream), timeout=timeout,
+             provider=(llama_cpp.provider(), model, "", llama_cpp.tweak_request))
+    if r.status_code >= 400:
+        _fallback(model, f"llama-server: {r.text[:200]}")
+        return None
+    return r
 
 
 def _openai_compat(req: dict) -> dict:
@@ -686,14 +749,23 @@ def _openai_compat(req: dict) -> dict:
     return out
 
 
-def chat(body: dict, stream=False, timeout=120):
-    p, name, key = _resolve(body["model"])
+def chat(body: dict, stream=False, timeout=120, provider=None):
+    """`provider`: (provider, model name, key, tweak(body, req)) for a local
+    engine (llama.cpp) instead of a configured remote provider."""
+    tweak, local = None, None
+    if provider:
+        p, name, key, tweak = provider
+        local = p["name"]
+    else:
+        p, name, key = _resolve(body["model"])
     kind = p["kind"]
     if kind in ("anthropic", "gemini") and not key:
         raise RemoteError(f"provider '{p['id']}' has no API key")
     fmt = body.get("format")
     req_body = {**body, "stream": stream}
     url, req = _BUILDERS[kind](p, name, req_body)
+    if tweak:
+        req = tweak(req_body, req)
     headers = _headers(p, key)
     t0 = time.time()
     to = timeout if isinstance(timeout, tuple) else (15, timeout)
@@ -706,7 +778,7 @@ def chat(body: dict, stream=False, timeout=120):
             msg = _err_text(r)
             r.close()
             return _Response(status=r.status_code, error=f"{p['id']}: {msg}")
-        return _Response(lines=_stream_lines(kind, r, t0), closer=r.close)
+        return _Response(lines=_stream_lines(kind, r, t0, local), closer=r.close)
     r = requests.post(url, json=req, headers=headers, timeout=to)
     if r.status_code >= 400 and fmt and kind in ("openai", "gemini"):
         # Some compatible servers don't support JSON schemas: retry with only
@@ -722,10 +794,11 @@ def chat(body: dict, stream=False, timeout=120):
     if r.status_code >= 400:
         return _Response(status=r.status_code, error=f"{p['id']}: {_err_text(r)}")
     try:
-        text, calls, tokens = _PARSERS[kind](r.json(), fmt)
+        raw = r.json()
+        text, calls, tokens = _PARSERS[kind](raw, fmt)
     except ValueError as e:
         return _Response(status=502, error=f"{p['id']}: invalid reply ({e})")
-    data = _final(text, calls, tokens, t0, fmt)
+    data = _final(text, calls, tokens, t0, fmt, local, raw.get("timings") if isinstance(raw, dict) else None)
     if stream:
         # Structured / non-streamable request asked as a stream: one chunk.
         return _Response(lines=iter([json.dumps(data).encode()]))

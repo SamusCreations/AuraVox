@@ -547,6 +547,13 @@ The Web UI uses the **"Aura"** design: a minimalist, mobile-first layout inspire
 
 ## 10. Change Notes
 
+### llama.cpp as a local AI engine (`feature/llama-cpp-backend`)
+
+- **New option in Shared settings → AI & Models → Local AI engine**: Ollama (default) or **llama.cpp** (`llama-server`). Ollama keeps managing models (list, download, update, delete); llama.cpp runs the very same GGUF files Ollama downloaded, including the vision projector and Gemma 4's multi-token-prediction draft head, so assistants keep their models and nothing else changes. One button installs the official llama.cpp build for the GPU (CUDA 13/12, or Vulkan) into `cache/llama.cpp/`.
+- **Same tuning as Ollama**: flash attention, q8_0 KV cache, 16k context × 2 parallel slots (so the precheck still runs alongside the reply), 2 models at most; advanced options for context, slots, KV type, speculative decoding and extra arguments.
+- **Safe by design**: if llama.cpp is missing, can't start or rejects a request, Ollama answers (logged once). Embeddings stay on Ollama. ComfyUI's VRAM swap, "Free memory" and the loaded-model badges know about llama.cpp. llama-server survives hot reloads and stops when AuraVox closes.
+- **Measured on the RTX 4080 SUPER with `gemma4:E4B` Q4_K_M** (same file, same settings; Ollama 0.40.14 vs llama.cpp b13101): prompt reading 9.9k → 16.7k tokens/s (cold time to first token with ~4k-token AuraVox prompt 0.47 → 0.31 s; 8.9k-token document 0.99 → 0.56 s), writing 185 vs 182 tokens/s (with the MTP draft; 132 without it), VRAM 5.36 → 5.16 GB, first load 4.5 → 9.3 s. Full voice turns end up the same: first speakable text 0.46 vs 0.50 s and whole reply 0.93 vs 0.89 s without tools, 2.3 vs 2.4 s with tools. Ollama stays the default; llama.cpp pays off with long prompts (documents, long chats, images).
+
 ### More natural and faster voice mode (`feature/modo-voz-natural`)
 
 - **Supertonic about 3x faster on GPU**: ONNX Runtime 1.26 rebuilds its cuDNN convolution plans whenever an input shape changes, which cost ~100 ms on almost every sentence. Text tokens and latent frames are now padded to multiples of 160 with masks, so shapes repeat: ~150 → ~52 ms per sentence (RTX 4080 SUPER), same audio (Whisper transcripts identical), plus a warm-up sentence at load. The 0.2-0.5 s of silence the model leaves before and after each sentence is trimmed (50 ms / 200 ms kept): the first sentence sounds sooner and sentences no longer have almost a second between them.

@@ -99,10 +99,12 @@ def supervise(argv: list) -> int:
                     break
         except KeyboardInterrupt:
             _stop(child)
+            _stop_engines()
             return 0
         if changed is None:
             code = child.returncode
             if code in (0, None):
+                _stop_engines()
                 return 0
             # Se cayó (p. ej. un error en el código recién guardado): se
             # espera a que se corrija.
@@ -118,6 +120,19 @@ def supervise(argv: list) -> int:
         print(f"\n[reload] {names} changed: restarting server…")
         time.sleep(0.4)  # que terminen de guardarse los demás archivos
         _stop(child)
+
+
+def _stop_engines() -> None:
+    """AuraVox is closing (not reloading): stop llama-server if it runs (it
+    outlives the reloads so the model isn't loaded again each time)."""
+    try:
+        from app.core import llama_cpp
+
+        if llama_cpp.running():
+            llama_cpp.stop()
+            print("llama-server stopped.")
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _stop(child) -> None:
