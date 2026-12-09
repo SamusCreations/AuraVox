@@ -44,7 +44,7 @@ KNOWN_FIELDS = {
     "label", "base_model", "voice", "speed", "language", "languages", "temperature",
     "top_k", "top_p", "max_history", "max_tool_rounds", "search_announcement",
     "fallback_message", "personality", "wake_word", "push_to_talk_key", "color", "think_pause",
-    "owner", "shared", "expressiveness", "phrases", "voice_emotion",
+    "owner", "shared", "expressiveness", "phrases", "voice_emotion", "active_listening",
 }
 EXPRESSIVENESS_LEVELS = ("none", "some", "lots")
 DEFAULT_EXPRESSIVENESS = "lots"
@@ -160,6 +160,7 @@ def assistant_view(name: str, section) -> dict:
         "color": _color(s.get("color")),
         "expressiveness": _expressiveness(s.get("expressiveness")),
         "voice_emotion": parse_bool(s.get("voice_emotion"), False),
+        "active_listening": parse_bool(s.get("active_listening"), True),
         "phrases": _phrases(s.get("phrases"), s.get("search_announcement"), s.get("fallback_message")),
         "owner": _owner(s.get("owner")),
         "shared": parse_bool(s.get("shared"), True),
@@ -226,6 +227,7 @@ def validate_assistant(data: dict, taken_names: set, languages: list, taken_keys
     out["base_model"] = base_model
     out["expressiveness"] = _expressiveness(data.get("expressiveness"))
     out["voice_emotion"] = parse_bool(data.get("voice_emotion"), False)
+    out["active_listening"] = parse_bool(data.get("active_listening"), True)
     out["phrases"] = _phrases(data.get("phrases"), data.get("search_announcement"), data.get("fallback_message"))
 
     voice = normalize_voice(_clean_line(data.get("voice")))
@@ -382,6 +384,7 @@ def _emit_assistant(a: dict) -> list:
     lines.append(f"  shared: {'true' if a.get('shared', True) else 'false'}")
     lines.append(f"  expressiveness: {_expressiveness(a.get('expressiveness'))}")
     lines.append(f"  voice_emotion: {'true' if a.get('voice_emotion') else 'false'}")
+    lines.append(f"  active_listening: {'true' if a.get('active_listening', True) else 'false'}")
     # Un objeto JSON es un mapeo YAML válido (en una línea por tipo).
     phrases = a.get("phrases") or _phrases(None)
     lines.append("  phrases:")

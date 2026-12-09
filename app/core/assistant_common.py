@@ -680,8 +680,10 @@ EXPRESSIVENESS = {
 # Tono de voz por frase (`voice_emotion` de cada asistente, solo con voces
 # que lo pueden actuar: ver voice_settings.supports_tone). El modelo escribe
 # una marca {tone: …} antes de la frase; no se muestra ni se lee: va como
-# instrucción (`instruct`) a Qwen3-TTS para esa frase y las siguientes,
-# hasta la próxima marca (ver ToneSplitter). Lo decide el modelo según lo
+# instrucción (`instruct`) a Qwen3-TTS para TODA la respuesta (ver ToneSplitter:
+# cada trozo se genera aparte y un tono distinto por trozo cambiaba la voz,
+# hasta el acento, entre frases). Solo {tone change: …} lo cambia, si el
+# usuario lo pidió explícitamente. Lo decide el modelo según lo
 # que dice y cómo viene la charla, no una tabla de emociones.
 VOICE_TONE_RULE = (
     "VOICE TONE: your voice can act. Right before a sentence, write a tone tag in curly braces: a few English "
@@ -689,12 +691,14 @@ VOICE_TONE_RULE = (
     "amused} or {tone: quiet, slow and sympathetic}. Choose it yourself from what you are saying, the user's mood "
     "and the moment in the conversation, the way an actor reads a line: excited news sounds excited, bad news "
     "gentle, a joke playful, a warning serious, plain facts friendly and relaxed. The tag is never read aloud or "
-    "shown: it sets the voice for the sentences after it, until the next tag. Put one at the very start of every "
-    "reply and a new one only where the feeling really changes (usually one or two per reply). It is the only "
-    "way to mark how to say something: never describe your tone in words or in parentheses, brackets or "
-    "asterisks."
+    "shown. Put exactly ONE at the very start of every reply: it sets the voice for the WHOLE reply, so pick the "
+    "tone that fits the reply as a whole and keep it, even if the content shifts a little. Only if the user "
+    "explicitly asked you to change how you sound partway (e.g. \"say the first part happy and the second sad\") "
+    "write {tone change: …} where it changes. It is the only way to mark how to say something: never describe "
+    "your tone in words or in parentheses, brackets or asterisks."
 )
-_TONE_REMINDER = "(Start your spoken reply with a {tone: …} tag that fits this moment.)"
+_TONE_REMINDER = ("(Start your spoken reply with ONE {tone: …} tag that fits this moment; it covers the whole "
+                  "reply. Only if the user asked for a change partway, mark it with {tone change: …}.)")
 
 
 def _turn_reminder(style: str, reply_lang: str, auto_langs=None, voice_tones: bool = False) -> str:
@@ -1179,8 +1183,8 @@ class SpeechChunker:
 # tono activado también vale "{warm and amused}" (a veces se olvidan del
 # "tone:"): por voz no hay otras llaves que decir. El espacio que sigue a la
 # marca se va con ella.
-_TONE_RE = re.compile(r"\{\s*tone\s*[:=]\s*([^{}\n]{0,80}?)\s*\}[ \t]*", re.I)
-_TONE_ANY_RE = re.compile(r"\{\s*(?:tone\s*[:=]\s*)?([^{}\n]{0,80}?)\s*\}[ \t]*", re.I)
+_TONE_RE = re.compile(r"\{\s*tone(\s+change)?\s*[:=]\s*([^{}\n]{0,80}?)\s*\}[ \t]*", re.I)
+_TONE_ANY_RE = re.compile(r"\{\s*(?:tone(\s+change)?\s*[:=]\s*)?([^{}\n]{0,80}?)\s*\}[ \t]*", re.I)
 
 
 def strip_tones(text: str, any_braces: bool = False) -> str:
@@ -1201,8 +1205,9 @@ class ToneSplitter:
     """Separa las marcas de tono del texto que llega en streaming y arma las
     frases para la voz con `chunker` (SpeechChunker). feed() devuelve (texto
     para mostrar, [(frase, tono)] listas para decir); el tono es el de la
-    última marca ("" si no hubo). Una marca a mitad de frase corta ahí, para
-    que cada trozo suene con el suyo. Una "{" sin cerrar se retiene hasta
+    primera marca para toda la respuesta ("" si no hubo); las demás se
+    quitan sin cambiarlo, salvo {tone change: …} (pedido explícito del
+    usuario), que corta la frase ahí. Una "{" sin cerrar se retiene hasta
     ver si es una marca. Sin `tones` solo trocea (las llaves no se tocan)."""
 
     def __init__(self, chunker: "SpeechChunker" = None, tones: bool = True):
@@ -1233,9 +1238,13 @@ class ToneSplitter:
             piece = text[pos:m.start()]
             shown.append(piece)
             said += self._said(piece)
-            if self.chunker:
-                said += [(s, self.tone) for s in self.chunker.flush()]
-            self.tone = clean_tone(m.group(1)) or self.tone
+            # Un solo tono por respuesta: el primero vale para todas las
+            # frases; otra marca solo lo cambia si es {tone change: …}.
+            tone = clean_tone(m.group(2)) if (not self.tone or m.group(1)) else ""
+            if tone and tone != self.tone:
+                if self.chunker:
+                    said += [(s, self.tone) for s in self.chunker.flush()]
+                self.tone = tone
             pos = m.end()
             self.eat_space = pos == len(text)
         shown.append(text[pos:])

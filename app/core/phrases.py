@@ -58,7 +58,7 @@ DEFAULTS = {
         "fallback": ["Se me trabó la respuesta, ¿puedes repetir la pregunta?", "Perdón, me perdí. ¿Me lo repites?",
                      "Ups, algo falló. ¿Lo puedes decir otra vez?", "No me salió bien, ¿me lo preguntas de nuevo?",
                      "Me enredé un poco, ¿lo repites?", "Disculpa, no pude responder. ¿Lo intentamos otra vez?"],
-        "listen": ["Mhm.", "Ajá.", "Sí.", "Ajá, sí.", "Ya veo.", "Claro."],
+        "listen": ["Mhm.", "Ajá.", "Claro.", "Sí.", "Ya veo.", "Entiendo.", "Por supuesto.", "Ajá, sí.", "Okey.", "Exacto.", "Sí, sí.", "Mmm, ya."],
     },
     "en": {
         "search": ["Searching the web.", "Let me look that up.", "One moment, I'll search for it.",
@@ -75,7 +75,7 @@ DEFAULTS = {
         "fallback": ["My answer got stuck, can you repeat the question?", "Sorry, I lost track. Could you say that again?",
                      "Oops, something went wrong. Can you repeat that?", "That didn't come out right, can you ask again?",
                      "I got tangled up, could you repeat it?", "Sorry, I couldn't answer. Shall we try again?"],
-        "listen": ["Mhm.", "Uh-huh.", "Yeah.", "Right.", "I see.", "Mm-hm."],
+        "listen": ["Mhm.", "Uh-huh.", "Yeah.", "Right.", "I see.", "Mm-hm.", "Sure.", "Of course.", "Okay.", "Got it.", "Totally.", "Yeah, yeah."],
     },
 }
 

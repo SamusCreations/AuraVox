@@ -527,6 +527,7 @@ function newDraft() {
     think_pause: L.think_pause.default,
     search_announcement: t("new.search"),
     expressiveness: "lots",
+  active_listening: true,
     voice_emotion: false,
     fallback_message: t("new.fallback"),
     personality: personalityTemplate(""),
@@ -1216,6 +1217,10 @@ function behaviorSection() {
       <select id="f-expressiveness" data-field="expressiveness">
         ${["none", "some", "lots"].map((v) => `<option value="${v}" ${(d.expressiveness || "lots") === v ? "selected" : ""}>${esc(t(`beh.expr_${v}`))}</option>`).join("")}
       </select><small>${esc(t("beh.expressiveness_help"))}</small></div>
+    <div class="act-option share-option" data-wrap="active_listening">
+      <label class="switch"><input type="checkbox" id="f-active-listening" ${d.active_listening !== false ? "checked" : ""}><span class="track" aria-hidden="true"></span> ${esc(t("beh.active_listening"))}</label>
+      <small class="note">${esc(t("beh.active_listening_help"))}</small>
+    </div>
     ${phrasesSettings(d)}
   </section>`;
 }
@@ -5885,24 +5890,26 @@ function micLevel(conv) {
 // Como en las mejores voces: en una pausa corta a mitad de lo que dices, el
 // asistente de la página dice bajito un "mhm" o "ajá" (frases "listen",
 // escritas por su modelo en su idioma y su personalidad, ver phrases.py)
-// para mostrar que te escucha. Solo con expresividad "Algo" (rara vez) o
-// "Mucha", nunca seguidos y nunca en la pausa que cierra tu turno (la de
-// "Pausa para pensar"). Los audios se preparan antes, para que suenen al
-// instante.
+// para mostrar que te escucha. Opción del asistente "Escucha activa"
+// (`active_listening`, activada por defecto); nunca seguidos y nunca en la
+// pausa que cierra tu turno (la de "Pausa para pensar"). Los audios se
+// preparan antes, para que suenen al instante, y sin tono (voz normal).
 const BACKCHANNEL = {
-  pauseMs: 550, // pausa tuya en la que cabe un "mhm" (múltiplo de 50, el paso de la escucha)
-  minTalkMs: { lots: 3000, some: 6000 }, // lo que tienes que haber hablado desde el último
-  chance: { lots: 0.7, some: 0.5 },
-  max: { lots: 3, some: 1 }, // por frase
+  pauseMs: 500, // pausa tuya en la que cabe un "mhm" (múltiplo de 50, el paso de la escucha)
+  minTalkMs: 2000, // lo que tienes que haber hablado desde el último
+  chance: 0.8,
+  max: 6, // por turno tuyo
+  prepared: 6, // distintos que se preparan
   volume: 0.6,
 };
+const activeListening = () => S.draft?.active_listening !== false;
 const BC = { urls: {}, el: null, until: 0, last: null };
 const STAND_IN = new Set(); // audios de la voz de respaldo (Qwen3-TTS preparándose)
 
 const backchannelId = (lang) => [S.view?.name || "", lang, S.draft?.voice, S.draft?.speed].join("|");
 
 async function prepareBackchannels(lang) {
-  if (!BACKCHANNEL.max[S.draft?.expressiveness || "lots"]) return;
+  if (!activeListening()) return;
   const id = backchannelId(lang);
   if (BC.urls[id]) return;
   const list = phrasePool(HOST, lang)?.listen;
@@ -5911,7 +5918,7 @@ async function prepareBackchannels(lang) {
   const tts = ttsParamsFor(HOST, lang);
   try {
     // De a uno (Qwen atiende una sola síntesis a la vez) y solo unos pocos.
-    for (const text of shuffled(list).slice(0, 3)) {
+    for (const text of shuffled(list).slice(0, BACKCHANNEL.prepared)) {
       const url = await ttsUrl(text, tts);
       if (STAND_IN.has(url)) throw new Error("stand-in voice");
       BC.urls[id].push(url);
@@ -5973,9 +5980,9 @@ function captureUtterance(conv, { barge = false, carry = null } = {}) {
     let silentMs = 0;
     let finished = false;
     // "Mhm" en tus pausas (ver BACKCHANNEL): no al interrumpirlo.
-    const bcLevel = barge ? "" : (S.draft?.expressiveness || "lots");
+    const bcOn = !barge && activeListening();
     const bcLang = spokenLang(CHAT.lang);
-    if (BACKCHANNEL.max[bcLevel]) prepareBackchannels(bcLang);
+    if (bcOn) prepareBackchannels(bcLang);
     let talkMs = 0;
     let bcCount = 0;
 
@@ -6016,9 +6023,9 @@ function captureUtterance(conv, { barge = false, carry = null } = {}) {
         const voiced = now >= BC.until && level > threshold * 0.8;
         silentMs = voiced ? 0 : silentMs + 50;
         if (voiced) talkMs += 50;
-        if (silentMs === BACKCHANNEL.pauseMs && bcCount < (BACKCHANNEL.max[bcLevel] || 0)
-            && talkMs >= BACKCHANNEL.minTalkMs[bcLevel] && CHAT.pauseMs >= BACKCHANNEL.pauseMs + 500
-            && !CHAT.busy && !CHAT.speaking && Math.random() < BACKCHANNEL.chance[bcLevel]) {
+        if (bcOn && silentMs === BACKCHANNEL.pauseMs && bcCount < BACKCHANNEL.max
+            && talkMs >= BACKCHANNEL.minTalkMs && CHAT.pauseMs >= BACKCHANNEL.pauseMs + 500
+            && !CHAT.busy && !CHAT.speaking && Math.random() < BACKCHANNEL.chance) {
           const url = backchannelUrl(bcLang);
           if (url) {
             playBackchannel(url);
@@ -6492,6 +6499,9 @@ function bindMain() {
       S.draft.voice_emotion = target.checked;
       renderEmotionNote();
       afterChange("voice_emotion");
+    } else if (target.id === "f-active-listening") {
+      S.draft.active_listening = target.checked;
+      afterChange("active_listening");
     } else if (target.id === "color-custom") {
       setColor(target.value);
       renderColorPicker();

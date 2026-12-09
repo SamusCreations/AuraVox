@@ -36,6 +36,7 @@ import os
 import sys
 import time
 import traceback
+import zlib
 
 # stdout es el canal de respuestas: todo lo que impriman las librerías va a
 # stderr (la app lo muestra en su consola con el prefijo [qwen-tts]).
@@ -238,8 +239,14 @@ def _synth(req: dict) -> dict:
     limit = _max_seconds(text)
     cap = min(int(req.get("max_new_tokens") or 1024), int(limit * 1.3 * 13) + 8)
     attempts = [voice, voice] + ([{**voice, "instruct": None}] if voice.get("instruct") else [])
+    # Same random start for every sentence of a voice: each sentence is
+    # generated on its own, and with a fresh random state the delivery (even
+    # the accent of a built-in speaker) wandered from one sentence to the
+    # next. A retry uses the next seed, so it doesn't repeat the run-on.
+    seed = zlib.crc32(str(voice.get("speaker") or voice.get("id") or "").encode("utf-8"))
     best = None
     for n, attempt in enumerate(attempts):
+        torch.manual_seed(seed + n)
         wavs, sr = _generate(text, req.get("language") or "Auto", attempt, cap)
         audio = len(wavs[0]) / sr
         if best is None or audio < best[1]:
