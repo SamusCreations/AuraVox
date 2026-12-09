@@ -321,7 +321,8 @@ def list_models() -> dict:
         r.raise_for_status()
         raw_models = r.json().get("models", [])
     except (requests.exceptions.RequestException, ValueError) as e:
-        return {"online": False, "error": str(e), "models": [], "hidden": [], "remote": llm_remote.remote_models()}
+        return {"online": False, "error": str(e), "models": [], "hidden": [], "remote": llm_remote.remote_models(),
+                "engine": llama_cpp.settings()["engine"]}
 
     installed = {m.get("name") or m.get("model") for m in raw_models}
     models, hidden = [], []
@@ -345,7 +346,8 @@ def list_models() -> dict:
         })
     models.sort(key=lambda x: x["name"].lower())
     hidden.sort(key=lambda x: x["name"].lower())
-    return {"online": True, "models": models, "hidden": hidden, "remote": llm_remote.remote_models()}
+    return {"online": True, "models": models, "hidden": hidden, "remote": llm_remote.remote_models(),
+            "engine": llama_cpp.settings()["engine"]}
 
 
 # ── Memoria de cada modelo ────────────────────────────────────────────
@@ -528,11 +530,67 @@ def model_memory() -> dict:
     }
 
 
+def _measure_llama_cpp(name: str) -> None:
+    """VRAM of a model in llama-server: how much GPU memory changes when it
+    loads (or, if it was already loaded, when it unloads; then it is loaded
+    again). llama-server reports no per-model VRAM, so this reads nvidia-smi;
+    the delta already includes the model process's CUDA context."""
+    def used() -> int:
+        time.sleep(1.0)  # let the driver settle
+        return _gpu().get("used") or 0
+
+    def wait_unloaded() -> None:
+        t0 = time.time()
+        while time.time() - t0 < 30:
+            st = next(((m.get("status") or {}) for m in llama_cpp.models() if m.get("id") == name), {})
+            if st.get("value") in (None, "unloaded"):
+                return
+            time.sleep(0.3)
+
+    was_loaded = name in llama_cpp.loaded()
+    before = used()
+    if was_loaded:
+        llama_cpp.unload(name)
+        wait_unloaded()
+        vram = before - used()
+        llama_cpp.load(name)
+    else:
+        if not llama_cpp.load(name):
+            raise store.ConfigError(tr("llamacpp_failed", error=llama_cpp.status().get("error") or "llama-server"),
+                                    status=502)
+        vram = used() - before
+        llama_cpp.unload(name)
+        wait_unloaded()
+    if vram <= 0:
+        return  # something else changed the GPU at the same time: no reading
+    digest = ""
+    try:
+        tags = requests.get(f"{OLLAMA_URL}/api/tags", timeout=4).json().get("models", [])
+        digest = next((m.get("digest", "") for m in tags if (m.get("name") or m.get("model")) == name), "")
+    except (requests.exceptions.RequestException, ValueError):
+        pass
+    ctx = llama_cpp.settings()["ctx"]
+    with _memory_lock:
+        data = _load_memory()
+        # Shown as vram + OLLAMA_PROCESS, like Ollama's readings.
+        data.setdefault("models", {})[name] = {
+            "digest": digest, "vram": max(int(vram) - OLLAMA_PROCESS, 0), "size": 0,
+            "ctx": ctx, "at": int(time.time()), "engine": "llamacpp"}
+        data["ctx"] = ctx
+        _save_memory(data)
+
+
 def measure_model(name: str) -> dict:
     """Carga el modelo un momento para medir su VRAM real; si no estaba
     cargado, lo descarga después para no dejar ocupada la memoria."""
     if not MODEL_NAME_RE.match(name or ""):
         raise store.ConfigError(tr("pull_name_invalid"))
+    if llama_cpp.active() and not llama_cpp.ensure_running() and llama_cpp.runnable(name):
+        # The chat models live in llama-server: loading one in Ollama as
+        # well would hold it twice in VRAM.
+        _measure_llama_cpp(name)
+        server_log.log("llama.cpp", f"measured memory for {name}")
+        return model_memory()
     try:
         was_loaded = any((m.get("name") or m.get("model")) == name
                          for m in requests.get(f"{OLLAMA_URL}/api/ps", timeout=4).json().get("models", []))

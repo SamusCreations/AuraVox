@@ -3899,8 +3899,11 @@ async function engineSave(changes) {
   renderEngineCard();
   try {
     ENG.st = await api("PUT", "/api/llm/engine", changes);
-    if (changes.engine) toast(t(changes.engine === "llamacpp" ? "eng.now_llamacpp" : "eng.now_ollama"), "ok");
-    else toast(t("eng.applied"), "ok");
+    if (changes.engine) {
+      toast(t(changes.engine === "llamacpp" ? "eng.now_llamacpp" : "eng.now_ollama"), "ok");
+      if (S.models) S.models.engine = ENG.st?.settings?.engine || changes.engine;
+      if (typeof renderOllamaStatus === "function") renderOllamaStatus();
+    } else toast(t("eng.applied"), "ok");
   } catch (err) {
     toast(err.message, "error", 7000);
   }

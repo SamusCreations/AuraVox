@@ -340,7 +340,9 @@ function renderOllamaStatus() {
   el.classList.toggle("offline", S.models.online === false);
   $(".status-text", el).textContent = S.models.online === null
     ? t("status.connecting")
-    : S.models.online ? t("status.online", { n: S.models.models.length }) : t("status.offline");
+    : S.models.online
+      ? t(S.models.engine === "llamacpp" ? "status.online_llamacpp" : "status.online", { n: S.models.models.length })
+      : t("status.offline");
 }
 
 // ── Navegación ─────────────────────────────────────────────────────────
