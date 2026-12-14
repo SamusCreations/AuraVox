@@ -681,6 +681,10 @@ def post(url, json=None, stream=False, timeout=120, **kw):  # noqa: A002 — mir
     model = body.get("model")
     if not is_remote(model):
         if _is_ollama_llm(url):
+            if body.get("keep_alive") not in (0, "0", "0s"):
+                from app.core import context_window
+
+                context_window.apply(body)  # the assistants' context for this model
             r = _local_engine(body, stream, timeout)
             if r is not None:
                 return r

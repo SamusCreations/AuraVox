@@ -527,6 +527,7 @@ function newDraft() {
     max_history: L.max_history.default,
     max_tool_rounds: L.max_tool_rounds.default,
     think_pause: L.think_pause.default,
+    context: 0,
     search_announcement: t("new.search"),
     expressiveness: "lots",
   active_listening: true,
@@ -809,6 +810,20 @@ function zoneLabel(field, value) {
 
 // Parámetro de comportamiento: slider + etiqueta en vivo del valor actual +
 // explicación desplegable (qué hace, cómo se nota al subir/bajar, rango).
+// Context window of the assistant (tokens): the engine's default or a
+// fixed size. A model runs with the largest size among its assistants.
+function contextField() {
+  const C = S.data.context || { default: 16384, options: [] };
+  const cur = Number(S.draft.context || 0);
+  const n = (v) => Number(v).toLocaleString(S.lang);
+  const opts = [...new Set([...C.options, ...(cur ? [cur] : [])])].sort((a, b) => a - b);
+  return `<div class="field" data-wrap="context"><label for="f-context">${esc(t("beh.context"))}</label>
+    <select id="f-context" data-field="context" data-num="int">
+      <option value="0" ${cur ? "" : "selected"}>${esc(t("beh.context_default", { n: n(C.default) }))}</option>
+      ${opts.map((v) => `<option value="${v}" ${cur === v ? "selected" : ""}>${esc(t("beh.context_tokens", { n: n(v) }))}</option>`).join("")}
+    </select><small>${esc(t("beh.context_help"))}</small><div class="err" data-err="context"></div></div>`;
+}
+
 function behaviorField({ field, min, max, step, sliderMax, int = false }) {
   const info = BEHAVIOR_INFO[field][S.lang];
   const value = S.draft[field];
@@ -1215,6 +1230,7 @@ function behaviorSection() {
       ${behaviorField({ field: "max_tool_rounds", min: L.max_tool_rounds.min, max: L.max_tool_rounds.max, step: 1, int: true })}
       ${behaviorField({ field: "think_pause", min: L.think_pause.min, max: L.think_pause.max, step: 0.25 })}
     </div>
+    ${contextField()}
     <div class="field" data-wrap="expressiveness"><label for="f-expressiveness">${esc(t("beh.expressiveness"))}</label>
       <select id="f-expressiveness" data-field="expressiveness">
         ${["none", "some", "lots"].map((v) => `<option value="${v}" ${(d.expressiveness || "lots") === v ? "selected" : ""}>${esc(t(`beh.expr_${v}`))}</option>`).join("")}
@@ -2239,6 +2255,7 @@ function renderShared() {
 
         <div class="cfg-section" data-cfg-section="system" ${S.settingsCat === "system" ? "" : "hidden"}>
           ${secHead(catMap.system)}
+          <section class="card" id="startup-card"></section>
           <section class="card" id="net-card"></section>
           <section class="card" id="diag-card"></section>
           <section class="card" id="backup-card"></section>
@@ -2265,6 +2282,7 @@ function renderShared() {
   loadOllamaUpdate().then((st) => { if (OLLAMA_BUSY.includes(st?.state)) pollOllamaUpdate(); });
   renderModelsCard();
   renderEngineCard();
+  renderStartupCard();
   renderProvidersCard();
   loadUpdates();
   mountFeatureCards("settings");
@@ -3099,6 +3117,9 @@ const CHAT = {
   // asistente, el servidor resume lo más viejo en vez de cortarlo (ver
   // features.js y chat_runtime.summarize).
   summary: "",
+  // Last context reading from the server ({used, limit, …}, see
+  // chat_runtime.context_usage): the ring in the chat header.
+  context: null,
   messages: [],
   busy: false,
   epoch: 0, // cambia al reiniciar: las respuestas que lleguen tarde se descartan
@@ -3304,6 +3325,7 @@ function resetChat() {
   CHAT.busy = false;
   CHAT.history = [];
   CHAT.summary = "";
+  CHAT.context = null;
   CHAT.messages = [];
   CHAT.lang = "auto";
   CHAT.lastLang = null;
@@ -3333,6 +3355,7 @@ function renderChat() {
       <span class="avatar orb-avatar js-assistant-avatar" id="head-avatar" aria-hidden="true"></span>
       <div class="head-text"><h1 id="head-title"></h1><p id="head-sub"></p></div>
       <div class="segmented" role="tablist">${tab("text", ICON.chat, "chat.mode_text_help")}${tab("voice", ICON.wave, "chat.mode_voice_help")}</div>
+      <details class="menu ctx-meter" id="ctx-meter">${ctxMeterHtml()}</details>
       <details class="menu chat-more">
         <summary class="icon-btn" aria-label="${esc(t("chat.more"))}" title="${esc(t("chat.more"))}">${ICON.more}</summary>
         <div class="menu-pop">
@@ -4841,7 +4864,7 @@ const CHAT_SAVE = { timer: null, sig: "", savedAt: 0, pending: null };
 
 const chatSig = () => {
   const last = CHAT.messages[CHAT.messages.length - 1];
-  return `${CHAT.owner}|${CHAT.messages.length}|${CHAT.history.length}|${CHAT.guests.join(",")}|${CHAT.lang}|${last?.text?.length || 0}|${CHAT.summary.length}`;
+  return `${CHAT.owner}|${CHAT.messages.length}|${CHAT.history.length}|${CHAT.guests.join(",")}|${CHAT.lang}|${last?.text?.length || 0}|${CHAT.summary.length}|${CHAT.context?.used || 0}`;
 };
 
 // Los cambios se juntan (800 ms) y se mandan de una vez; `now` (al salir
@@ -4856,7 +4879,7 @@ function persistChat(now = false, { clear = false } = {}) {
     if (sig !== CHAT_SAVE.sig || clear) {
       CHAT_SAVE.sig = sig;
       // Las listas de ahora (resetChat crea otras): se guarda lo de este asistente.
-      CHAT_SAVE.pending = { owner: CHAT.owner, data: { messages: CHAT.messages, history: CHAT.history, guests: CHAT.guests, lang: CHAT.lang, summary: CHAT.summary } };
+      CHAT_SAVE.pending = { owner: CHAT.owner, data: { messages: CHAT.messages, history: CHAT.history, guests: CHAT.guests, lang: CHAT.lang, summary: CHAT.summary, context: CHAT.context } };
     }
   }
   if (!CHAT_SAVE.pending) return;
@@ -4903,6 +4926,7 @@ async function restoreChat(name, { onlyIfNewer = false } = {}) {
   CHAT.messages = data.messages;
   CHAT.history = data.history || [];
   CHAT.summary = data.summary || "";
+  CHAT.context = data.context || null;
   CHAT.lang = data.lang || CHAT.lang;
   CHAT.guests = (data.guests || []).filter((g) => S.data.assistants.some((a) => a.name === g && sameModel(a)));
   const lastLang = [...CHAT.messages].reverse().find((m) => m.lang && m.lang !== "auto");

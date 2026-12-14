@@ -547,6 +547,14 @@ The Web UI uses the **"Aura"** design: a minimalist, mobile-first layout inspire
 
 ## 10. Change Notes
 
+### Start with Windows, preload and context per assistant (`feature/inicio-windows-contexto`)
+
+- **Start with Windows** (Shared settings → System → Startup): AuraVox opens minimized when you sign in, without the browser.
+- **Minimum memory by default**: the server starts with no model or voice loaded and frees the AuraVox models an earlier run left in Ollama (measured: 6.7 GB → 0.85 GB of VRAM at start). Everything loads when it's first needed.
+- **Preload an assistant** (same card): its model is ready when the server starts and, optionally, its voice (Supertonic or Qwen3-TTS) and Whisper too (measured: model + Supertonic + Whisper ready in ~10 s after start).
+- **Context per assistant** (assistant → Behavior → Context): engine default or 4k-128k tokens, for Ollama (`num_ctx`) and llama.cpp. A model shared by several assistants uses the largest.
+- **Context meter in every chat**: a ring in the chat header fills green → amber → red as the model's context fills; it opens a panel with tokens used and left, model and engine, context size, history sent and whether older messages were summarized. Saved with the conversation.
+
 ### llama.cpp as a local AI engine (`feature/llama-cpp-backend`)
 
 - **New option in Shared settings → AI & Models → Local AI engine**: Ollama (default) or **llama.cpp** (`llama-server`). Ollama keeps managing models (list, download, update, delete); llama.cpp runs the very same GGUF files Ollama downloaded, including the vision projector and Gemma 4's multi-token-prediction draft head, so assistants keep their models and nothing else changes. One button installs the official llama.cpp build for the GPU (CUDA 13/12, or Vulkan) into `cache/llama.cpp/`.

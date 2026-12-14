@@ -76,8 +76,24 @@ def _trim(data: dict) -> dict:
         "lang": str(data.get("lang") or "auto")[:10],
         # Resumen de lo más viejo (ver chat_runtime.summarize).
         "summary": str(data.get("summary") or "")[:SUMMARY_MAX],
+        # Last context meter reading (see chat_runtime.context_usage).
+        "context": _context(data.get("context")),
         "updated_at": time.time(),
     }
+
+
+def _context(value):
+    if not isinstance(value, dict):
+        return None
+    out = {}
+    for key in ("used", "limit", "configured", "history", "max_history"):
+        try:
+            out[key] = max(0, min(int(value.get(key) or 0), 10_000_000))
+        except (TypeError, ValueError):
+            out[key] = 0
+    out["model"] = str(value.get("model") or "")[:120]
+    out["engine"] = str(value.get("engine") or "")[:20]
+    return out if out["used"] else None
 
 
 def save(name: str, data: dict, profile: str) -> dict:

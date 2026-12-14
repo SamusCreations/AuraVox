@@ -578,7 +578,7 @@ CUES = {
 
 def chat(cfg: dict, shared_context: str, history: list, reply_lang: str, on_tool_call=None, style: str = "text",
          auto_langs=None, on_places=None, group=None, on_group=None, cue: str = None, on_file=None,
-         skill_ctx=None, on_text=None, tones: bool = False) -> tuple:
+         skill_ctx=None, on_text=None, tones: bool = False, usage: dict = None) -> tuple:
     """Una respuesta del asistente descrito por `cfg` (formato de
     config_store.assistant_view, puede ser un borrador sin guardar).
     Devuelve (texto, idioma de la respuesta).
@@ -597,7 +597,9 @@ def chat(cfg: dict, shared_context: str, history: list, reply_lang: str, on_tool
     `on_text(tipo, texto)`: la respuesta en streaming ("delta"/"reset", ver
     assistant_common.ask_with_tools).
     `tones`: por voz, el modelo marca el tono de cada frase ({tone: …}, ver
-    voice_tones_for); la respuesta devuelta trae las marcas."""
+    voice_tones_for); la respuesta devuelta trae las marcas.
+    `usage`: if given, filled with the context use of the last round (see
+    context_usage) for the chat's context meter."""
     from app.core import skills
     from app.core.assistant_engine import OLLAMA_URL, TOOLS, call_tool
     from app.tools.nearby_places import locate_place, search_nearby
@@ -695,7 +697,27 @@ def chat(cfg: dict, shared_context: str, history: list, reply_lang: str, on_tool
     )
     shown = f", first token at {first['at']:.1f}s" if "at" in first else ""
     log("chat", f"{label} → reply in {time.time() - t0:.1f}s{shown} ({len(reply.split())} words): «{_short(reply, 90)}»")
+    if usage is not None:
+        usage.update(context_usage(cfg, info, len(history)))
     return reply, reply_lang or info.get("language") or cfg["language"]
+
+
+def context_usage(cfg: dict, info: dict, history_len: int) -> dict:
+    """What the chat's context meter shows: tokens the model held in the
+    last round, the model's context size, the history kept and the cap."""
+    from app.core import context_window, llm_remote
+
+    model = cfg["base_model"]
+    remote = llm_remote.is_remote(model)
+    return {
+        "used": int(info.get("context_used") or 0),
+        "limit": None if remote else context_window.effective(model),
+        "configured": context_window.clean(cfg.get("context")),
+        "model": model,
+        "engine": info.get("engine") or ("api" if remote else None),
+        "history": min(history_len, cfg["max_history"]),
+        "max_history": cfg["max_history"],
+    }
 
 
 # ── Resumen de chats largos ────────────────────────────────────────────
@@ -837,9 +859,11 @@ def route_addressees(cfg: dict, history: list, labels: dict, outsiders: dict = N
 
 
 def prewarm_voices() -> bool:
-    """Si algún asistente usa una voz clonada, prepara Qwen3-TTS en segundo
-    plano (con compilación tarda minutos: mejor que no le toque a la
-    primera respuesta). True si empezó.
+    """Qwen3-TTS after the assistants changed: if it is loaded (or loading)
+    with a kind of voice no assistant uses any more, switches to the kind
+    in use. It is never started from nothing here: the server starts with
+    the least memory possible, and Qwen loads with the first reply that
+    needs it or with the startup preload (see preload). True si empezó.
     Si ya ninguno la usa, cierra su proceso: ocupa ~2,8 GB de VRAM y, con
     un modelo de 12B cargado, la GPU se llenaba y todo iba 30 veces más
     lento (ver _warn_if_gpu_full)."""
@@ -854,6 +878,8 @@ def prewarm_voices() -> bool:
         # used, otherwise warm up the first kind in use.
         if engine().loaded_kind in kinds:
             return False
+        if not engine().loaded_kind and not engine().warming:
+            return False  # nothing loaded: it loads when a reply needs it
         if engine().warm_up_async(kinds[0]):
             log("voice", f"warming up Qwen3-TTS ({engine().model_name(kinds[0])}) in the background "
                          "(using fallback voice in the meantime)")
@@ -861,6 +887,78 @@ def prewarm_voices() -> bool:
     elif not engine().warming and engine().release():
         log("memory", "no assistant uses a Qwen3-TTS voice: closed Qwen3-TTS (freed its VRAM)")
     return False
+
+
+def preload(name: str, voice: bool = True) -> None:
+    """Startup preload (startup_settings): the assistant's model and, with
+    `voice`, its voice (Supertonic or Qwen3-TTS) and Whisper, so its first
+    reply doesn't wait for any of them. Runs in the background."""
+    from app.core import config_store as store, llm_remote, voice_settings
+    from app.core.assistant_engine import OLLAMA_URL
+    from app.voice.qwen_tts import engine
+
+    cfg = next((a for a in store.load_state()["assistants"] if a["name"] == name), None)
+    if not cfg:
+        log("startup", f"preload: assistant '{name}' no longer exists", "warn")
+        return
+    label = (cfg.get("label") or name).upper()
+    model = cfg["base_model"]
+    t0 = time.time()
+    if not llm_remote.is_remote(model):
+        try:
+            # No messages: Ollama (or llama.cpp, through llm_remote) only loads it.
+            r = llm_remote.post(OLLAMA_URL, json={"model": model, "messages": [], "keep_alive": CHAT_KEEP_ALIVE},
+                                timeout=300)
+            r.raise_for_status()
+            log("startup", f"preloaded {model} for {label} in {time.time() - t0:.1f}s")
+        except Exception as e:  # noqa: BLE001 — the server works without it
+            log("startup", f"could not preload {model}: {e}", "warn")
+    if not voice:
+        return
+    v = cfg["voice"]
+    if voice_settings.is_custom(v) or voice_settings.is_preset(v):
+        kind = "preset" if voice_settings.is_preset(v) else "clone"
+        if engine().warm_up_async(kind):
+            log("startup", f"warming up Qwen3-TTS ({engine().model_name(kind)}) for {label}")
+    else:
+        try:
+            with _tts_lock:
+                _load_tts()
+        except Exception as e:  # noqa: BLE001
+            log("startup", f"could not load Supertonic: {e}", "warn")
+    try:
+        load_stt()
+    except Exception as e:  # noqa: BLE001
+        log("startup", f"could not load Whisper: {e}", "warn")
+
+
+def release_at_start(keep: str = "") -> None:
+    """Server start: frees the AuraVox models an earlier run left loaded
+    (keep_alive -1 keeps them in Ollama after AuraVox closes), except
+    `keep` (the preloaded one). Models of other programs are left alone."""
+    import requests as _rq
+
+    from app.core import config_store as store, embeddings, llama_cpp
+    from app.core.assistant_engine import OLLAMA_URL
+
+    ours = {a["base_model"] for a in store.load_state()["assistants"]}
+    base = OLLAMA_URL.rsplit("/api/", 1)[0]
+    freed = []
+    try:
+        for m in _rq.get(f"{base}/api/ps", timeout=4).json().get("models", []):
+            name = m.get("name") or m.get("model")
+            if name and name != keep and (name in ours or name.split(":")[0] == embeddings.MODEL):
+                unload_ollama_model(name)
+                freed.append(name)
+    except (_rq.exceptions.RequestException, ValueError):
+        pass
+    if llama_cpp.running():
+        for name in llama_cpp.loaded():
+            if name != keep:
+                llama_cpp.unload(name)
+                freed.append(f"{name} (llama.cpp)")
+    if freed:
+        log("memory", f"freed at startup (left loaded by an earlier run): {', '.join(freed)}")
 
 
 def _gpu_memory():

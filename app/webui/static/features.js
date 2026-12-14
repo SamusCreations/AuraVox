@@ -4190,3 +4190,116 @@ async function provSave() {
   PROV.busy = false;
   renderProvidersCard();
 }
+
+// ── Context meter (chat header) ──────────────────────────────────────
+// A ring that fills as the model's context fills up, green → amber → red
+// by what is left; it opens a panel with the details. The numbers come
+// from the server after each reply (event "context", see
+// chat_runtime.context_usage) and are saved with the chat.
+function ctxLevel(c) {
+  if (!c?.used || !c.limit) return { pct: 0, cls: "none" };
+  const pct = Math.min(100, Math.round((c.used / c.limit) * 100));
+  return { pct, cls: pct >= 80 ? "bad" : pct >= 50 ? "mid" : "good" };
+}
+
+function ctxMeterHtml() {
+  const c = CHAT.context;
+  const { pct, cls } = ctxLevel(c);
+  const r = 8;
+  const len = 2 * Math.PI * r;
+  const n = (v) => Number(v || 0).toLocaleString(S.lang);
+  const label = c?.used && c.limit ? t("ctx.ring", { pct }) : t("ctx.ring_none");
+  const ring = `<svg viewBox="0 0 22 22" width="22" height="22" aria-hidden="true">
+      <circle cx="11" cy="11" r="${r}" fill="none" stroke-width="3" class="ctx-track"/>
+      <circle cx="11" cy="11" r="${r}" fill="none" stroke-width="3" stroke-linecap="round" class="ctx-fill"
+        stroke-dasharray="${((len * pct) / 100).toFixed(2)} ${len.toFixed(2)}" transform="rotate(-90 11 11)"/></svg>`;
+  let body;
+  if (!c?.used) {
+    body = `<p class="ctx-empty">${esc(t("ctx.empty"))}</p>`;
+  } else {
+    const left = c.limit ? Math.max(0, c.limit - c.used) : null;
+    const engine = { ollama: "Ollama", "llama.cpp": "llama.cpp", api: "API" }[c.engine] || c.engine || "";
+    const rows = [
+      [t("ctx.used"), c.limit ? `${n(c.used)} / ${n(c.limit)} (${pct} %)` : n(c.used)],
+      ...(left !== null ? [[t("ctx.left"), n(left)]] : []),
+      [t("ctx.model"), `${c.model}${engine ? ` · ${engine}` : ""}`],
+      ...(c.limit ? [[t("ctx.size"), c.configured ? t("ctx.size_set", { n: n(c.configured) }) : t("ctx.size_default")]] : []),
+      [t("ctx.history"), t("ctx.history_val", { n: c.history, max: c.max_history })],
+      [t("ctx.summary"), t(CHAT.summary ? "ctx.summary_on" : "ctx.summary_off")],
+    ];
+    body = `${c.limit ? `<div class="ctx-bar ${cls}"><span style="width:${pct}%"></span></div>` : ""}
+      <dl class="ctx-rows">${rows.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join("")}</dl>
+      <p class="ctx-note">${esc(t(cls === "bad" ? "ctx.note_full" : "ctx.note"))}</p>`;
+  }
+  return `<summary class="icon-btn ctx-ring ${cls}" aria-label="${esc(label)}" title="${esc(label)}">${ring}</summary>
+    <div class="menu-pop ctx-pop"><h3>${esc(t("ctx.title"))}</h3>${body}</div>`;
+}
+
+function refreshCtxMeter() {
+  const el = $("#ctx-meter");
+  if (el) el.innerHTML = ctxMeterHtml();
+}
+
+FEATURE_EVENTS.context = (ev, { epoch }) => {
+  if (epoch !== CHAT.epoch) return;
+  const { type, ...data } = ev;
+  CHAT.context = data;
+  refreshCtxMeter();
+  persistChat();
+};
+
+// ── Startup: start with Windows and preload (Settings → System) ───────
+// See app/core/startup_settings.py and chat_runtime.preload.
+const STARTUP = { st: null, busy: false };
+
+async function loadStartup() {
+  try {
+    STARTUP.st = await api("GET", "/api/llm/startup");
+  } catch {
+    STARTUP.st = STARTUP.st || { error: true };
+  }
+  renderStartupCard();
+}
+
+function renderStartupCard() {
+  const box = $("#startup-card");
+  if (!box) return;
+  if (!isAdmin()) { box.hidden = true; return; }
+  if (!STARTUP.st) {
+    box.innerHTML = `<div class="card-head"><div><h2>${esc(t("st.title"))}</h2></div></div><p class="note">…</p>`;
+    loadStartup();
+    return;
+  }
+  const st = STARTUP.st;
+  const dis = STARTUP.busy ? "disabled" : "";
+  const options = (S.data?.assistants || []).map((a) =>
+    `<option value="${esc(a.name)}" ${st.preload === a.name ? "selected" : ""}>${esc(displayName(a))} · ${esc(a.base_model)}</option>`).join("");
+  box.innerHTML = `
+    <div class="card-head"><div><h2>${esc(t("st.title"))}</h2><p>${esc(t("st.sub"))}</p></div></div>
+    ${st.autostart_supported === false ? `<p class="note">${esc(t("st.autostart_na"))}</p>` : `
+    <label class="switch"><input type="checkbox" id="st-autostart" ${st.autostart ? "checked" : ""} ${dis}><span class="track"></span>${esc(t("st.autostart"))}</label>
+    <small class="note">${esc(t("st.autostart_help"))}</small>`}
+    <div class="field"><label for="st-preload">${esc(t("st.preload"))}</label>
+      <select id="st-preload" ${dis}><option value="" ${st.preload ? "" : "selected"}>${esc(t("st.preload_none"))}</option>${options}</select>
+      <small>${esc(t("st.preload_help"))}</small></div>
+    ${st.preload ? `<label class="switch"><input type="checkbox" id="st-voice" ${st.preload_voice ? "checked" : ""} ${dis}><span class="track"></span>${esc(t("st.preload_voice"))}</label>
+    <small class="note">${esc(t("st.preload_voice_help"))}</small>` : ""}`;
+  box.onchange = (e) => {
+    if (e.target.id === "st-autostart") startupSave({ autostart: e.target.checked });
+    else if (e.target.id === "st-preload") startupSave({ preload: e.target.value });
+    else if (e.target.id === "st-voice") startupSave({ preload_voice: e.target.checked });
+  };
+}
+
+async function startupSave(changes) {
+  STARTUP.busy = true;
+  renderStartupCard();
+  try {
+    STARTUP.st = await api("PUT", "/api/llm/startup", changes);
+    toast(t("autostart" in changes ? (changes.autostart ? "st.on" : "st.off") : "st.saved"), "ok");
+  } catch (err) {
+    toast(err.message, "error", 7000);
+  }
+  STARTUP.busy = false;
+  renderStartupCard();
+}

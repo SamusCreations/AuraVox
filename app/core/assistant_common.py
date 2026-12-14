@@ -1587,6 +1587,12 @@ def ask_with_tools(
             "remote": llm_remote.is_remote(model),
             "engine": data.get("engine"),  # "llama.cpp" when it answered instead of Ollama
         })
+        if info is not None and data.get("prompt_eval_count"):
+            # Tokens in the model's context after this round (llama.cpp
+            # reports the reused prompt prefix apart, as cache_n): the
+            # chat's context meter shows the last one.
+            info["context_used"] = (data.get("prompt_eval_count") or 0) + (data.get("cache_n") or 0) +                 (data.get("eval_count") or 0)
+            info["engine"] = data.get("engine") or ("api" if llm_remote.is_remote(model) else "ollama")
 
         tool_calls = None if final_only else message.get("tool_calls")
         if tool_calls:

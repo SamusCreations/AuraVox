@@ -273,7 +273,10 @@ def _ollama_load(model: str):
         return
     base = _ollama()
     try:
-        r = requests.post(base + "/api/generate", json={"model": model, "keep_alive": _keep_alive()}, timeout=120)
+        from app.core import context_window  # same context as the chat, or Ollama reloads it on the next turn
+
+        r = requests.post(base + "/api/generate", json=context_window.apply({"model": model, "keep_alive": _keep_alive()}),
+                          timeout=120)
         if r.status_code >= 400:
             requests.post(base + "/api/embed", json={"model": model, "input": "warm up", "keep_alive": _keep_alive()},
                           timeout=120)

@@ -33,6 +33,7 @@ import zipfile
 import requests
 
 from app import paths
+from app.core import context_window
 
 SETTINGS_JSON = os.path.join(paths.CONFIG_DIR, "llm_backend.json")
 INSTALL_DIR = os.path.join(paths.ROOT, "cache", "llama.cpp")
@@ -354,6 +355,9 @@ def _write_preset() -> str:
         lines += [f"[{name}]", f"model = {got['model']}"]
         if got["mmproj"]:
             lines.append(f"mmproj = {got['mmproj']}")
+        ctx = context_window.model_ctx(name, s["ctx"])
+        if ctx and ctx != s["ctx"]:
+            lines.append(f"c = {ctx * s['parallel']}")  # its assistants' context (see context_window)
         if got["draft"] and s["draft"]:
             # Multi-token prediction with the model's own draft head, as Ollama
             # does: ~130 → ~180 tokens/s with Gemma 4 E4B (RTX 4080 SUPER).

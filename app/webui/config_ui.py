@@ -59,7 +59,7 @@ server_log.install()
 from app import paths
 from app.core import assistant_common
 from app.core import config_store as store
-from app.core import llm_remote, llama_cpp, hf_hub, secrets_store
+from app.core import context_window, llm_remote, llama_cpp, hf_hub, secrets_store, startup_settings
 from app.core import phrases
 from app.voice import wake_word_utils as ww
 from app.webui import chat_runtime, chat_store, dev_reload, file_store, i18n, model_updates, network, ollama_update
@@ -133,6 +133,9 @@ def _meta() -> dict:
         "languages": _LANGUAGES,
         "voices": voices,
         "limits": limits,
+        # Context window choices for an assistant (0 = the engine's default).
+        "context": {"default": context_window.default_ctx(),
+                    "options": [4096, 8192, 16384, 32768, 65536, 131072]},
         "text_defaults": _TEXT_DEFAULTS,
         "wake_ratio": ww.DEFAULT_RATIO,
         "ptt_keys": list(KEY_CODES),
@@ -597,7 +600,7 @@ def measure_model(name: str) -> dict:
         # Si ya estaba cargado (el de los asistentes) se le deja su
         # keep_alive: con "60s" se descargaba al minuto, entre turnos.
         keep = chat_runtime.CHAT_KEEP_ALIVE if was_loaded else "60s"
-        requests.post(f"{OLLAMA_URL}/api/generate", json={"model": name, "prompt": "", "keep_alive": keep},
+        requests.post(f"{OLLAMA_URL}/api/generate", json=context_window.apply({"model": name, "prompt": "", "keep_alive": keep}),
                       timeout=300).raise_for_status()
         _record_loaded(requests.get(f"{OLLAMA_URL}/api/ps", timeout=4).json().get("models", []))
         if not was_loaded:
@@ -767,6 +770,25 @@ def models_api(method: str, path: str, data: dict, query: dict):
                 if after["engine"] == "llamacpp" and llama_cpp.installed_build():
                     threading.Thread(target=llama_cpp.ensure_running, name="llamacpp-start", daemon=True).start()
             return llama_cpp.status()
+        if path == "/api/llm/startup":
+            # Start with Windows and what the server preloads when it starts
+            # (see app/core/startup_settings.py).
+            if method == "PUT":
+                if "autostart" in data:
+                    try:
+                        startup_settings.set_autostart(bool(data["autostart"]))
+                    except OSError as e:
+                        raise store.ConfigError(tr("autostart_failed", error=e), status=500)
+                    server_log.log("startup", "start with Windows " + ("on" if data["autostart"] else "off"))
+                if {"preload", "preload_voice"} & set(data):
+                    names = [a["name"] for a in store.load_state()["assistants"]]
+                    try:
+                        st = startup_settings.save(data, names)
+                    except ValueError:
+                        raise store.ConfigError(tr("assistant_missing", name=str(data.get("preload"))), status=400)
+                    server_log.log("startup", f"preload at start: {st['preload'] or 'nothing'}"
+                                              + (" (with voice)" if st["preload"] and st["preload_voice"] else ""))
+            return startup_settings.status()
         if method == "POST" and path == "/api/llm/engine/install":
             return llama_cpp.install()
         if method == "GET" and path == "/api/llm/engine/version":
@@ -1568,6 +1590,7 @@ class Handler(BaseHTTPRequestHandler):
                     knowledge.rename_assistant(m.group(1), name)
                     chat_store.rename_assistant(m.group(1), name)
                     reminders.rename_assistant(m.group(1), name)
+                    startup_settings.rename_assistant(m.group(1), name)
                     routines.rename_assistant(m.group(1), name)
                     server_log.log("assistants", f"renamed {m.group(1)} → {name}")
                 chat_runtime.prewarm_voices()
@@ -1576,6 +1599,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._check_editable(m.group(1))
                 store.delete_assistant(m.group(1), data.get("version"))
                 knowledge.delete_assistant(m.group(1))
+                startup_settings.forget_assistant(m.group(1))
                 chat_runtime.prewarm_voices()
                 return self._send_json({"state": self._state()})
             if method == "PUT" and path == "/api/shared":
@@ -2410,6 +2434,7 @@ class Handler(BaseHTTPRequestHandler):
             if previous:
                 shared_context = ((shared_context + "\n\n") if shared_context else "") + \
                     chat_runtime.SUMMARY_NOTE.format(summary=previous)
+            usage = {}
             with assistant_common.user_context_for(user_ctx):
                 reply, reply_lang = chat_runtime.chat(
                     cfg, shared_context, history, lang,
@@ -2429,6 +2454,7 @@ class Handler(BaseHTTPRequestHandler):
                     skill_ctx=skill_ctx,
                     on_text=on_text,
                     tones=tones,
+                    usage=usage,
                 )
             if splitter:
                 shown, said = splitter.finish()
@@ -2437,6 +2463,8 @@ class Handler(BaseHTTPRequestHandler):
                 for sentence, tone in later + said:
                     say(sentence, tone, reply_lang)
             reply = assistant_common.strip_tones(reply, any_braces=tones).strip()
+            if usage.get("used"):
+                emit({"type": "context", **usage})  # the chat's context meter
             emit({"type": "reply", "text": reply, "lang": reply_lang})
             # El resumen de lo viejo, después de responder: la página ya
             # está hablando y lo recibe al final del mismo flujo.
@@ -2676,6 +2704,20 @@ def _bind(port: int) -> ThreadingHTTPServer:
     raise SystemExit(f"Could not bind any port between {port} and {port + 9} ({last_error}).")
 
 
+def _startup_memory() -> None:
+    """Server start: by default nothing stays loaded (models an earlier run
+    left in Ollama are freed); with an assistant chosen in Settings, its
+    model and voice are loaded (startup_settings, chat_runtime.preload)."""
+    st = startup_settings.settings()
+    cfg = next((a for a in store.load_state()["assistants"] if a["name"] == st["preload"]), None)
+    try:
+        chat_runtime.release_at_start(keep=cfg["base_model"] if cfg else "")
+    except Exception as e:  # noqa: BLE001
+        server_log.log("memory", f"could not free models at startup: {e}", "warn")
+    if cfg:
+        chat_runtime.preload(cfg["name"], st["preload_voice"])
+
+
 def main():
     parser = argparse.ArgumentParser(description="AuraVox Web UI and local assistant server.")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
@@ -2720,7 +2762,8 @@ def main():
     # abierta (y no está silenciado desde la interfaz).
     LISTENER = VoiceListener(enabled=not args.no_voice)
     LISTENER.start()
-    chat_runtime.prewarm_voices()  # voces clonadas: en segundo plano
+    if os.environ.get("AURAVOX_RESTART") != "1":  # not on a hot reload: the chat keeps its model
+        threading.Thread(target=_startup_memory, name="startup-memory", daemon=True).start()
     model_updates.auto_loop(start_pull, pull_status)  # versiones nuevas de los modelos
     network.start(Handler)  # acceso desde otros dispositivos de la red (HTTPS)
     file_store.cleanup(force=True)  # adjuntos que ya no usa ninguna conversación

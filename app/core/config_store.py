@@ -32,6 +32,7 @@ from app.core.assistant_common import (
     parse_language_list,
     pipeline_languages,
 )
+from app.core import context_window
 from app.paths import ASSISTANTS_YAML as CONFIG_PATH
 from app.voice import wake_word_utils as ww
 from app.voice.push_to_talk import normalize_key
@@ -44,7 +45,7 @@ KNOWN_FIELDS = {
     "label", "base_model", "voice", "speed", "language", "languages", "temperature",
     "top_k", "top_p", "max_history", "max_tool_rounds", "search_announcement",
     "fallback_message", "personality", "wake_word", "push_to_talk_key", "color", "think_pause",
-    "owner", "shared", "expressiveness", "phrases", "voice_emotion", "active_listening",
+    "owner", "shared", "expressiveness", "phrases", "voice_emotion", "active_listening", "context",
 }
 EXPRESSIVENESS_LEVELS = ("none", "some", "lots")
 DEFAULT_EXPRESSIVENESS = "lots"
@@ -164,6 +165,8 @@ def assistant_view(name: str, section) -> dict:
         "phrases": _phrases(s.get("phrases"), s.get("search_announcement"), s.get("fallback_message")),
         "owner": _owner(s.get("owner")),
         "shared": parse_bool(s.get("shared"), True),
+        # Context window in tokens; 0 = the engine's default (context_window.py).
+        "context": context_window.clean(s.get("context")),
     }
     for key, (default, lo, hi) in _NUMERIC_DEFAULTS.items():
         out[key] = _coerce(s.get(key, default), default, lo, hi, float)
@@ -229,6 +232,13 @@ def validate_assistant(data: dict, taken_names: set, languages: list, taken_keys
     out["voice_emotion"] = parse_bool(data.get("voice_emotion"), False)
     out["active_listening"] = parse_bool(data.get("active_listening"), True)
     out["phrases"] = _phrases(data.get("phrases"), data.get("search_announcement"), data.get("fallback_message"))
+    try:
+        ctx = int(float(data.get("context") or 0))
+        if ctx and not context_window.MIN_CTX <= ctx <= context_window.MAX_CTX:
+            raise ValueError
+        out["context"] = max(ctx, 0)
+    except (TypeError, ValueError):
+        errors["context"] = tr("int_range", lo=context_window.MIN_CTX, hi=context_window.MAX_CTX)
 
     voice = normalize_voice(_clean_line(data.get("voice")))
     if not is_valid_voice(voice):
@@ -397,6 +407,7 @@ def _emit_assistant(a: dict) -> list:
     ]
     for key in ("temperature", "top_k", "top_p", "max_history", "max_tool_rounds", "think_pause"):
         lines.append(f"  {key}: {_num(a[key])}")
+    lines.append(f"  context: {int(a.get('context') or 0)}")
     for key in _TEXT_DEFAULTS:
         lines.append(f"  {key}: {_q(a[key])}")
     lines += [
