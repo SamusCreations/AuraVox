@@ -30,16 +30,18 @@ VALID_VOICE_CODES = {"F1", "F2", "F3", "F4", "F5", "M1", "M2", "M3", "M4", "M5"}
 def normalize_voice(value) -> str:
     """Código de voz tal como se guarda: "M5" (Supertonic, en mayúsculas) o
     "custom:<id>" (clonada, ver voice_settings)."""
-    from app.core import voice_settings
+    from app.core import voice_api, voice_settings
 
     value = str(value or "").strip()
+    if voice_api.is_api(value):  # "api:<service>:<voice>": the voice id keeps its case
+        return voice_api.normalize(value)
     return value.lower() if voice_settings.is_qwen(value.lower()) else value.upper()
 
 
 def is_valid_voice(code: str) -> bool:
-    from app.core import voice_settings
+    from app.core import voice_api, voice_settings
 
-    return code in VALID_VOICE_CODES or code in voice_settings.voice_codes()
+    return code in VALID_VOICE_CODES or code in voice_settings.voice_codes() or code in voice_api.voice_codes()
 OLLAMA_TAGS_URL = "http://127.0.0.1:11434/api/tags"
 
 # keep_alive que se manda en cada petición a Ollama (ver ask_with_tools):

@@ -46,6 +46,7 @@ KNOWN_FIELDS = {
     "top_k", "top_p", "max_history", "max_tool_rounds", "search_announcement",
     "fallback_message", "personality", "wake_word", "push_to_talk_key", "color", "think_pause",
     "owner", "shared", "expressiveness", "phrases", "voice_emotion", "active_listening", "context",
+    "folder_access",
 }
 EXPRESSIVENESS_LEVELS = ("none", "some", "lots")
 DEFAULT_EXPRESSIVENESS = "lots"
@@ -162,6 +163,7 @@ def assistant_view(name: str, section) -> dict:
         "expressiveness": _expressiveness(s.get("expressiveness")),
         "voice_emotion": parse_bool(s.get("voice_emotion"), False),
         "active_listening": parse_bool(s.get("active_listening"), True),
+        "folder_access": parse_bool(s.get("folder_access"), True),
         "phrases": _phrases(s.get("phrases"), s.get("search_announcement"), s.get("fallback_message")),
         "owner": _owner(s.get("owner")),
         "shared": parse_bool(s.get("shared"), True),
@@ -231,6 +233,7 @@ def validate_assistant(data: dict, taken_names: set, languages: list, taken_keys
     out["expressiveness"] = _expressiveness(data.get("expressiveness"))
     out["voice_emotion"] = parse_bool(data.get("voice_emotion"), False)
     out["active_listening"] = parse_bool(data.get("active_listening"), True)
+    out["folder_access"] = parse_bool(data.get("folder_access"), True)
     out["phrases"] = _phrases(data.get("phrases"), data.get("search_announcement"), data.get("fallback_message"))
     try:
         ctx = int(float(data.get("context") or 0))
@@ -395,6 +398,8 @@ def _emit_assistant(a: dict) -> list:
     lines.append(f"  expressiveness: {_expressiveness(a.get('expressiveness'))}")
     lines.append(f"  voice_emotion: {'true' if a.get('voice_emotion') else 'false'}")
     lines.append(f"  active_listening: {'true' if a.get('active_listening', True) else 'false'}")
+    if a.get("folder_access", True) is False:
+        lines.append("  folder_access: false")
     # Un objeto JSON es un mapeo YAML válido (en una línea por tipo).
     phrases = a.get("phrases") or _phrases(None)
     lines.append("  phrases:")

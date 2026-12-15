@@ -178,15 +178,22 @@ const isPresetVoice = (code) => String(code || "").startsWith("qwen:");
 const isQwenVoice = (code) => isCustomVoice(code) || isPresetVoice(code);
 const presetVoices = () => S.data?.voice_settings?.preset_voices || [];
 const presetVoice = (code) => presetVoices().find((v) => v.code === code);
+// Voces de servicios en línea (ver app/core/voice_api.py): "api:<servicio>:<voz>".
+const isApiVoice = (code) => String(code || "").startsWith("api:");
+const apiVoices = () => S.data?.voice_settings?.api_voices || [];
+const apiVoice = (code) => apiVoices().find((v) => v.code === code);
 const presetModelReady = () => !!S.data?.voice_settings?.qwen?.models?.preset;
-const voiceName = (code) => (isCustomVoice(code)
+const voiceName = (code) => (isApiVoice(code) ? (apiVoice(code)?.name || code.split(":").slice(2).join(":"))
+  : isCustomVoice(code)
   ? (customVoice(code)?.name || code)
   : isPresetVoice(code) ? (presetVoice(code)?.name || code)
     : t(voiceGender(code) === "female" ? "voice.female" : "voice.male", { n: String(code).slice(1) }));
 // Muestra de una voz en el idioma de la interfaz (las clonadas, con su marca:
 // si se cambia el audio o el texto de referencia, es otra muestra; las
 // predefinidas, con el tamaño del modelo, que cambia cómo suenan).
-const previewUrl = (code) => (isCustomVoice(code)
+const previewUrl = (code) => (isApiVoice(code)
+  ? `/previews/${S.lang}/api~${code.slice(4).replace(":", "~")}.wav`
+  : isCustomVoice(code)
   ? `/previews/${S.lang}/custom-${code.slice(7)}.wav?v=${customVoice(code)?.stamp || ""}`
   : isPresetVoice(code) ? `/previews/${S.lang}/qwen-${code.slice(5)}.wav?m=${S.data?.voice_settings?.qwen_model || ""}`
     : `/previews/${S.lang}/${code}.wav`);
@@ -531,6 +538,7 @@ function newDraft() {
     search_announcement: t("new.search"),
     expressiveness: "lots",
   active_listening: true,
+  folder_access: true,
     voice_emotion: false,
     fallback_message: t("new.fallback"),
     personality: personalityTemplate(""),
@@ -1153,7 +1161,10 @@ function voiceSection() {
         <p class="note">${esc(t("voice.preset_sub"))}</p>
         <div class="qwen-dl" data-qwen-dl>${qwenDlHtml()}</div>
         <div class="voice-grid">${presetVoices().map((v) => voiceCard({ code: v.code })).join("")}</div>
-      </div></div>
+      </div>
+      ${apiVoices().length ? `<div class="voice-group"><h3>${esc(t("voice.api_group"))}</h3>
+        <p class="note">${esc(t("voice.api_sub"))}</p>
+        <div class="voice-grid">${apiVoices().map((v) => voiceCard({ code: v.code })).join("")}</div></div>` : ""}</div>
     ${sliderField({ field: "speed", label: esc(t("voice.speed")), value: d.speed, min: L.min, max: L.max, step: 0.01, help: esc(t("voice.speed_help")) })}
     <div class="act-option share-option" data-wrap="voice_emotion">
       <label class="switch"><input type="checkbox" id="f-voice-emotion" ${d.voice_emotion ? "checked" : ""}><span class="track" aria-hidden="true"></span> ${esc(t("voice.emotion"))}</label>
@@ -1183,6 +1194,14 @@ function voiceCard(v) {
   const name = voiceName(v.code);
   const custom = isCustomVoice(v.code) ? customVoice(v.code) : null;
   const preset = isPresetVoice(v.code) ? presetVoice(v.code) : null;
+  const remote = isApiVoice(v.code) ? apiVoice(v.code) : null;
+  if (remote) {
+    return `<div class="voice-card ${sel ? "selected" : ""} custom" role="radio" aria-checked="${sel}" tabindex="0" data-voice="${esc(v.code)}">
+    <button type="button" class="play" data-play="${esc(v.code)}" aria-label="${esc(t("voice.listen", { name }))}">${ICON.play}</button>
+    <span class="vc-text"><strong>${esc(remote.name)}</strong><span>${esc(remote.provider)}</span></span>
+    <span class="check">${ICON.check}</span>
+  </div>`;
+  }
   const sub = custom ? t("voice.custom_sub", { lang: langName(custom.language) })
     : preset ? `${t(`qv.${preset.id}`)} · ${langName(preset.language)}` : name;
   const canPlay = !preset || presetModelReady();
@@ -1238,6 +1257,10 @@ function behaviorSection() {
     <div class="act-option share-option" data-wrap="active_listening">
       <label class="switch"><input type="checkbox" id="f-active-listening" ${d.active_listening !== false ? "checked" : ""}><span class="track" aria-hidden="true"></span> ${esc(t("beh.active_listening"))}</label>
       <small class="note">${esc(t("beh.active_listening_help"))}</small>
+    </div>
+    <div class="act-option share-option" data-wrap="folder_access">
+      <label class="switch"><input type="checkbox" id="f-folder-access" ${d.folder_access !== false ? "checked" : ""}><span class="track" aria-hidden="true"></span> ${esc(t("beh.folder_access"))}</label>
+      <small class="note">${esc(t("beh.folder_access_help"))}</small>
     </div>
     ${phrasesSettings(d)}
   </section>`;
@@ -1358,7 +1381,7 @@ function updateHead() {
   if (!d || !$("#head-title")) return;
   const title = displayName(d);
   $("#head-title").textContent = title;
-  $("#head-sub").textContent = t("head.sub", { model: d.base_model || t("head.no_model"), voice: d.voice, langs: langsSummary(d) });
+  $("#head-sub").textContent = t("head.sub", { model: d.base_model || t("head.no_model"), voice: isApiVoice(d.voice) || isQwenVoice(d.voice) ? voiceName(d.voice) : d.voice, langs: langsSummary(d) });
   const { h, s } = assistantColor(d);
   $$(".js-assistant-avatar").forEach((av) => { av.textContent = d.name ? title[0] : "+"; });
   // El escenario (y el aro del modo voz) y la vista previa toman el color.
@@ -2223,6 +2246,7 @@ function renderShared() {
         <div class="cfg-section" data-cfg-section="voice" ${S.settingsCat === "voice" ? "" : "hidden"}>
           ${secHead(catMap.voice)}
           <section class="card" id="voices-card"></section>
+          <section class="card" id="voiceapi-card"></section>
           <section class="card" id="excl-card">
             <div class="card-head"><div><h2>${esc(t("shared.excl"))}</h2><p>${t("shared.excl_sub")}</p></div></div>
             <div class="field" data-wrap="exclusions">
@@ -2248,6 +2272,7 @@ function renderShared() {
 
         <div class="cfg-section" data-cfg-section="plugins" ${S.settingsCat === "plugins" ? "" : "hidden"}>
           ${secHead(catMap.plugins)}
+          <section class="card" id="folders-card"></section>
           <section class="card" id="plugins-card"></section>
           <section class="card" id="mcp-card"></section>
           ${extraFeatureCards}
@@ -2283,6 +2308,8 @@ function renderShared() {
   renderModelsCard();
   renderEngineCard();
   renderStartupCard();
+  renderFoldersCard();
+  renderVoiceApiCard();
   renderProvidersCard();
   loadUpdates();
   mountFeatureCards("settings");
@@ -6529,6 +6556,9 @@ function bindMain() {
     } else if (target.id === "f-active-listening") {
       S.draft.active_listening = target.checked;
       afterChange("active_listening");
+    } else if (target.id === "f-folder-access") {
+      S.draft.folder_access = target.checked;
+      afterChange("folder_access");
     } else if (target.id === "color-custom") {
       setColor(target.value);
       renderColorPicker();

@@ -60,6 +60,8 @@ class Ctx:
         # búsqueda) con el mismo registro que el resto.
         self.call_base_tool = call_base_tool
         self.files = []
+        # A page is listening (it can show a permission card, see app/skills/folders.py).
+        self.interactive = emit is not None
 
     def allowed(self, min_role: str) -> bool:
         return RANKS.get(self.role, 0) >= RANKS.get(min_role, 3)
@@ -124,13 +126,14 @@ def _ensure_builtin() -> None:
         if _builtin_loaded:
             return
         _builtin_loaded = True
-    from app.skills import knowledge, lists, memory, reminders, routines
+    from app.skills import folders, knowledge, lists, memory, reminders, routines
 
     register(memory)
     register(reminders)
     register(lists)
     register(knowledge)
     register(routines)
+    register(folders)
     from app.core import mcp_client, plugins
 
     register(plugins)

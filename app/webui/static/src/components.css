@@ -2002,3 +2002,21 @@ a.icon-btn { text-decoration: none; }
 @media (forced-colors: active) {
   .cap.karaoke .k-now { background: Highlight; color: HighlightText; }
 }
+
+/* Folder library and permission cards (features.js: renderFoldersCard, renderPermDock) */
+.fold-row .fold-label { max-width: 260px; padding: 4px 8px; font-weight: 600; }
+.fold-opts { display: flex; flex-wrap: wrap; gap: 8px; margin: 6px 0 2px; }
+.fold-opts select { max-width: 260px; }
+.fold-browse { border: 1px solid var(--border); border-radius: 12px; padding: 12px; margin-bottom: 12px; display: flex; flex-direction: column; gap: 10px; }
+.fold-path { display: flex; gap: 8px; }
+.fold-path .text-input { flex: 1; }
+.fold-dirs { max-height: 260px; overflow: auto; display: flex; flex-direction: column; gap: 2px; }
+.fold-dir { display: flex; align-items: center; gap: 8px; text-align: left; padding: 6px 8px; border-radius: 8px; background: transparent; border: 0; color: inherit; cursor: pointer; font: inherit; }
+.fold-dir:hover { background: var(--panel-2); }
+.fold-acts { display: flex; gap: 8px; flex-wrap: wrap; }
+.perm-dock { position: fixed; right: 16px; bottom: 16px; z-index: 80; display: flex; flex-direction: column; gap: 10px; width: min(420px, calc(100vw - 32px)); }
+.perm-card { background: var(--panel); border: 1px solid var(--accent); border-radius: 14px; padding: 14px; box-shadow: 0 12px 40px rgba(0, 0, 0, 0.35); display: flex; flex-direction: column; gap: 8px; }
+.perm-head { display: flex; align-items: center; gap: 8px; }
+.perm-card p { margin: 0; word-break: break-all; }
+.perm-detail { margin: 0; max-height: 140px; overflow: auto; font-size: 12px; white-space: pre-wrap; background: rgba(127, 127, 127, 0.1); border-radius: 8px; padding: 8px; }
+.perm-acts { display: flex; gap: 8px; flex-wrap: wrap; }

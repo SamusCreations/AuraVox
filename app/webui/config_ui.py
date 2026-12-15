@@ -65,13 +65,14 @@ from app.voice import wake_word_utils as ww
 from app.webui import chat_runtime, chat_store, dev_reload, file_store, i18n, model_updates, network, ollama_update
 from app.webui import profiles
 from app.core import skills
+from app.skills import folders as skill_folders
 from app.skills import knowledge, lists, memory, reminders, routines
 from app.webui import notify
 from app.webui import assistant_io
 from app.webui import backup
 from app.webui import dashboard
 from app.webui.voice_listener import VoiceListener
-from app.core import voice_settings
+from app.core import voice_api, voice_settings
 from app.voice import voice_reference
 from app.core import attachments
 from app.core.assistant_common import (
@@ -115,7 +116,8 @@ OLD_FILE_CHARS = 1500          # de los más viejos queda el principio
 MAX_MESSAGE_CHARS = 32_000     # texto total de los adjuntos de un mensaje
 B64_RE = re.compile(r"^[A-Za-z0-9+/=\s]+$")
 MODEL_NAME_RE = re.compile(r"^[\w.\-/:]{1,200}$")
-PREVIEW_RE = re.compile(r"^/previews/([a-z]{2})/([FM][1-5]|custom-[a-z0-9][a-z0-9_-]{0,39}|qwen-[a-z_]{1,20})\.wav$")
+PREVIEW_RE = re.compile(r"^/previews/([a-z]{2})/([FM][1-5]|custom-[a-z0-9][a-z0-9_-]{0,39}|qwen-[a-z_]{1,20}"
+                        r"|api~[a-z0-9][a-z0-9_-]{0,31}~[A-Za-z0-9_.-]{1,80})\.wav$")
 VOICE_AUDIO_RE = re.compile(r"^/voices/([a-z0-9][a-z0-9_-]{0,39})\.wav$")
 
 _LANGUAGES = []  # se calcula una vez al arrancar (importar faster_whisper tarda un poco)
@@ -167,6 +169,8 @@ def _voice_settings_state() -> dict:
         "qwen_languages": sorted(QWEN_LANGUAGES),
         "custom_voices": voices,
         "preset_voices": voice_settings.preset_voices(),
+        "api_voices": voice_api.voices(),
+        "stt_api": (voice_api.stt_provider() or {}).get("name", ""),
         "qwen_download": _qwen_download.status(),
     }
 
@@ -273,7 +277,7 @@ def required_role(method: str, path: str) -> str:
                                                  "/api/backups", "/api/llm/", "/api/hf/")):
         return "admin"
     if path.startswith(("/api/assistants", "/api/chats/", "/api/memory", "/api/knowledge/", "/api/routines")) or path in (
-            "/api/profile/me", "/api/models/measure", "/api/files/delete"):
+            "/api/profile/me", "/api/models/measure", "/api/files/delete", "/api/folders/permission"):
         return "user"
     return "guest"
 
@@ -789,6 +793,39 @@ def models_api(method: str, path: str, data: dict, query: dict):
                     server_log.log("startup", f"preload at start: {st['preload'] or 'nothing'}"
                                               + (" (with voice)" if st["preload"] and st["preload_voice"] else ""))
             return startup_settings.status()
+        if path == "/api/llm/folders":
+            # The folder library the assistants can use (app/skills/folders.py).
+            if method == "PUT":
+                try:
+                    saved = skill_folders.save(data.get("folders"))
+                except FileNotFoundError as e:
+                    raise store.ConfigError(tr("folder_missing", path=e), status=400)
+                except PermissionError as e:
+                    raise store.ConfigError(tr("folder_blocked", path=e), status=400)
+                server_log.log("folders", "library: " + (", ".join(f"{f['label']} ({f['access']}, {f['roles']})"
+                                                                   for f in saved) or "empty"))
+            return {"folders": skill_folders.load(), "levels": list(skill_folders.LEVELS),
+                    "roles": list(skill_folders.ROLES)}
+        if method == "GET" and path == "/api/llm/folders/browse":
+            try:
+                return skill_folders.browse(q("path"))
+            except (FileNotFoundError, NotADirectoryError) as e:
+                raise store.ConfigError(tr("folder_missing", path=e), status=400)
+        if path == "/api/llm/voice-apis":
+            # Online text-to-speech / speech-to-text services (app/core/voice_api.py).
+            if method == "PUT":
+                st = voice_api.save(data.get("providers"), data.get("stt") or "")
+                server_log.log("voice", "voice services: " + (", ".join(p["name"] for p in st["providers"]) or "none")
+                                        + f"; listening with {st['stt'] or 'Whisper'}")
+                return st
+            return voice_api.state()
+        if method == "POST" and path == "/api/llm/voice-apis/voices":
+            try:
+                return {"voices": voice_api.fetch_voices(str(data.get("id") or ""))}
+            except voice_api.VoiceApiError as e:
+                raise store.ConfigError(tr("voiceapi_failed", error=e), status=502)
+        if method == "POST" and path == "/api/llm/voice-apis/test":
+            return _test_voice_api(str(data.get("id") or ""))
         if method == "POST" and path == "/api/llm/engine/install":
             return llama_cpp.install()
         if method == "GET" and path == "/api/llm/engine/version":
@@ -821,6 +858,31 @@ def models_api(method: str, path: str, data: dict, query: dict):
         key = "hf_failed" if path.startswith("/api/hf/") else "llm_failed"
         raise store.ConfigError(tr(key, error=e), status=400 if isinstance(e, ValueError) else 502)
     return None
+
+
+def _test_voice_api(pid: str) -> dict:
+    """Says a sentence with the service's first voice and, if it listens,
+    transcribes it back (with a local voice when it doesn't speak)."""
+    p = voice_api.get_provider(pid)
+    if not p:
+        raise store.ConfigError(tr("voiceapi_failed", error=pid), status=404)
+    out = {}
+    text = "Hola, esta es una prueba de voz de AuraVox."
+    try:
+        if p.get("tts_model") and p.get("voices"):
+            t0 = time.time()
+            wav = voice_api.synthesize(voice_api.code_for(pid, p["voices"][0]["id"]), text, 1.0, "es")
+            out["tts_ms"] = int((time.time() - t0) * 1000)
+        else:
+            wav = chat_runtime.synthesize(text, "M5", 1.0, "es")
+        if p.get("stt_model"):
+            t0 = time.time()
+            heard, lang = voice_api.transcribe(wav, ["es"], "es", p)
+            out.update(stt_ms=int((time.time() - t0) * 1000), heard=heard, lang=lang)
+    except voice_api.VoiceApiError as e:
+        raise store.ConfigError(tr("voiceapi_failed", error=e), status=502)
+    server_log.log("voice", f"tested voice service {p['name']}: {out}")
+    return out
 
 
 def delete_model(name: str) -> dict:
@@ -1336,6 +1398,10 @@ class Handler(BaseHTTPRequestHandler):
             if m and m.group(1) in chat_runtime.PREVIEW_TEXT:
                 code = (m.group(2).replace("custom-", voice_settings.CUSTOM_PREFIX, 1)
                         .replace("qwen-", voice_settings.PRESET_PREFIX, 1))
+                if code.startswith("api~"):
+                    code = "api:" + code[4:].replace("~", ":", 1)
+                    if code not in voice_api.voice_codes():
+                        return self._send_json({"error": tr("voice_missing", id=m.group(2))}, 404)
                 if (code.startswith((voice_settings.CUSTOM_PREFIX, voice_settings.PRESET_PREFIX))
                         and not voice_settings.get_voice(code)):
                     return self._send_json({"error": tr("voice_missing", id=m.group(2))}, 404)
@@ -1497,6 +1563,12 @@ class Handler(BaseHTTPRequestHandler):
                 # archivos que subió se borran ya si nadie más los usa.
                 ids = [str(x) for x in (self._body(MAX_BODY).get("ids") or [])][:200]
                 return self._send_json({"removed": file_store.forget(ids)})
+            if method == "POST" and path == "/api/folders/permission":
+                # The user's answer to a folder permission card (app/skills/folders.py).
+                body = self._body(MAX_BODY)
+                ok = skill_folders.answer(str(body.get("id") or ""), self._owner(), bool(body.get("allow")),
+                                          bool(body.get("remember")))
+                return self._send_json({"ok": ok}, 200 if ok else 404)
             if method == "POST" and path == "/api/files/delete":
                 # Biblioteca del perfil (#/media, #/files): borrar uno o varios.
                 if self._sess.get("guest"):

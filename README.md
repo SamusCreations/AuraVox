@@ -547,6 +547,11 @@ The Web UI uses the **"Aura"** design: a minimalist, mobile-first layout inspire
 
 ## 10. Change Notes
 
+### Folder library and voice services by API (`feature/carpetas-y-voz-api`)
+
+- **Folder library** (Shared settings → Plugins → Folder library): pick folders of this PC that every assistant can use, each with a permission level like a coding agent's modes: *Read only*, *Ask before changing* (each change shows a card with Allow / Allow 30 min / Don't allow), *Edit without asking* (move, rename and delete still ask) and *Full control*. Each folder is for administrators only or for every profile (never the guest), and an assistant can be left out (assistant → Behavior). The assistants list, read (text, code, Word, Excel, PowerPoint, OpenDocument…), search, create, edit, move, copy and delete (to the Recycle Bin) only inside those folders; AuraVox's own configuration is never reachable.
+- **Voice services by API** (Shared settings → Voice): OpenAI or any compatible server (Groq, LocalAI, Speaches, Kokoro-FastAPI…) and ElevenLabs, with editable model names. Their voices show up in each assistant's voice picker; one service can do the speech recognition for every assistant instead of Whisper (no Whisper VRAM). If a service fails, the local voice (Supertonic M5) speaks and Whisper listens.
+
 ### Start with Windows, preload and context per assistant (`feature/inicio-windows-contexto`)
 
 - **Start with Windows** (Shared settings → System → Startup): AuraVox opens minimized when you sign in, without the browser.

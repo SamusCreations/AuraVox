@@ -4303,3 +4303,362 @@ async function startupSave(changes) {
   STARTUP.busy = false;
   renderStartupCard();
 }
+
+// ── Folder library (Settings → Plugins and tools) ──────────────────────
+// Folders of this PC the assistants can read and change, with an access
+// level each (see app/skills/folders.py).
+const FOLD = { list: null, levels: [], browse: null, busy: false };
+
+async function loadFolders() {
+  try {
+    const r = await api("GET", "/api/llm/folders");
+    FOLD.list = r.folders;
+    FOLD.levels = r.levels;
+  } catch (err) {
+    FOLD.list = FOLD.list || [];
+    toast(err.message, "error");
+  }
+  renderFoldersCard();
+}
+
+function folderRowHtml(f, i) {
+  const opt = (v, cur, key) => `<option value="${v}" ${v === cur ? "selected" : ""}>${esc(t(`${key}_${v}`))}</option>`;
+  return `<div class="mm-row fold-row" data-i="${i}">
+    <div class="mm-main">
+      <div class="mm-name">${svgIcon("folder", 15)}<input class="text-input fold-label" data-fold-label="${i}" value="${esc(f.label)}" maxlength="40" aria-label="${esc(t("fold.label"))}"></div>
+      <div class="mm-meta">${esc(f.path)}</div>
+      <div class="fold-opts">
+        <select data-fold-access="${i}" aria-label="${esc(t("fold.access"))}">${FOLD.levels.map((v) => opt(v, f.access, "fold.lvl")).join("")}</select>
+        <select data-fold-roles="${i}" aria-label="${esc(t("fold.roles"))}">${["admin", "user"].map((v) => opt(v, f.roles, "fold.who")).join("")}</select>
+      </div>
+      <small class="note">${esc(t(`fold.lvl_${f.access}_help`))}</small>
+    </div>
+    <div class="mm-acts"><button class="icon-btn danger" type="button" data-fold="remove" data-i="${i}" title="${esc(t("fold.remove"))}" aria-label="${esc(t("fold.remove"))}">${svgIcon("trash", 16)}</button></div>
+  </div>`;
+}
+
+function folderBrowseHtml() {
+  const b = FOLD.browse;
+  return `<div class="fold-browse">
+    <div class="fold-path"><input class="text-input" id="fold-path" value="${esc(b.path)}" placeholder="C:\\Users\\…\\Documents" spellcheck="false" autocomplete="off" aria-label="${esc(t("fold.path"))}">
+      <button class="btn btn-sm" type="button" data-fold="go">${esc(t("fold.go"))}</button></div>
+    <div class="fold-dirs">
+      ${b.path ? `<button class="fold-dir" type="button" data-fold-open="${esc(b.parent || "")}">↑ ..</button>` : ""}
+      ${b.dirs.map((d) => `<button class="fold-dir" type="button" data-fold-open="${esc(d.path)}">${svgIcon("folder", 14)} ${esc(d.name)}</button>`).join("") || `<p class="note">${esc(t("fold.no_subdirs"))}</p>`}
+    </div>
+    <div class="fold-acts">
+      <button class="btn btn-primary btn-sm" type="button" data-fold="pick" ${b.path ? "" : "disabled"}>${esc(t("fold.pick"))}</button>
+      <button class="btn btn-sm" type="button" data-fold="cancel">${esc(t("fold.cancel"))}</button>
+    </div>
+  </div>`;
+}
+
+function renderFoldersCard() {
+  const box = $("#folders-card");
+  if (!box) return;
+  if (!isAdmin()) { box.hidden = true; return; }
+  if (FOLD.list == null) {
+    box.innerHTML = `<div class="card-head"><div><h2>${esc(t("fold.title"))}</h2></div></div><p class="note">…</p>`;
+    loadFolders();
+    return;
+  }
+  box.innerHTML = `
+    <div class="card-head"><div><h2>${esc(t("fold.title"))}</h2><p>${esc(t("fold.sub"))}</p></div>
+      ${FOLD.browse ? "" : `<button class="btn btn-sm" type="button" data-fold="add">${svgIcon("folder", 14)} ${esc(t("fold.add"))}</button>`}</div>
+    ${FOLD.browse ? folderBrowseHtml() : ""}
+    <div class="mm-list">${FOLD.list.map(folderRowHtml).join("") || `<p class="empty">${esc(t("fold.none"))}</p>`}</div>
+    <small class="note">${esc(t("fold.note"))}</small>`;
+  box.onclick = onFolderClick;
+  box.onchange = (e) => {
+    const el = e.target;
+    if (el.dataset.foldAccess) FOLD.list[+el.dataset.foldAccess].access = el.value;
+    else if (el.dataset.foldRoles) FOLD.list[+el.dataset.foldRoles].roles = el.value;
+    else if (el.dataset.foldLabel) FOLD.list[+el.dataset.foldLabel].label = el.value.trim();
+    else return;
+    foldersSave();
+  };
+  box.onkeydown = (e) => { if (e.key === "Enter" && e.target.id === "fold-path") { e.preventDefault(); folderBrowse(e.target.value.trim()); } };
+}
+
+async function folderBrowse(path) {
+  try {
+    FOLD.browse = await api("GET", `/api/llm/folders/browse?path=${encodeURIComponent(path || "")}`);
+  } catch (err) {
+    toast(err.message, "error");
+  }
+  renderFoldersCard();
+}
+
+async function onFolderClick(e) {
+  const open = e.target.closest("[data-fold-open]");
+  if (open) return folderBrowse(open.dataset.foldOpen);
+  const b = e.target.closest("[data-fold]");
+  if (!b) return;
+  const act = b.dataset.fold;
+  if (act === "add") return folderBrowse("");
+  if (act === "cancel") { FOLD.browse = null; return renderFoldersCard(); }
+  if (act === "go") return folderBrowse($("#fold-path").value.trim());
+  if (act === "pick") {
+    FOLD.list.push({ path: FOLD.browse.path, label: "", access: "ask", roles: "admin" });
+    FOLD.browse = null;
+    return foldersSave();
+  }
+  if (act === "remove") {
+    FOLD.list.splice(+b.dataset.i, 1);
+    return foldersSave();
+  }
+}
+
+async function foldersSave() {
+  try {
+    const r = await api("PUT", "/api/llm/folders", { folders: FOLD.list });
+    FOLD.list = r.folders;
+    toast(t("fold.saved"), "ok");
+  } catch (err) {
+    toast(err.message, "error", 7000);
+    await loadFolders();
+    return;
+  }
+  renderFoldersCard();
+}
+
+// ── Permission cards: an assistant asks to change a file ───────────────
+// The chat's tool waits for this answer (POST /api/folders/permission).
+const PERM = new Map();
+
+function renderPermDock() {
+  let dock = $("#perm-dock");
+  if (!PERM.size) { if (dock) dock.remove(); return; }
+  if (!dock) {
+    dock = document.createElement("div");
+    dock.id = "perm-dock";
+    dock.className = "perm-dock";
+    dock.setAttribute("role", "alertdialog");
+    document.body.appendChild(dock);
+    dock.onclick = onPermClick;
+  }
+  dock.innerHTML = [...PERM.values()].map((p) => `
+    <div class="perm-card" data-perm="${esc(p.id)}">
+      <div class="perm-head">${svgIcon("shield", 16)}<strong>${esc(t("perm.title", { who: p.who || "" }))}</strong></div>
+      <p>${esc(t(`perm.act_${p.action}`))}: <code>${esc(p.path)}</code></p>
+      ${p.detail ? `<pre class="perm-detail">${esc(p.detail)}</pre>` : ""}
+      <small class="note">${esc(t("perm.level", { folder: p.folder, level: t(`fold.lvl_${p.access}`) }))}</small>
+      <div class="perm-acts">
+        <button class="btn btn-primary btn-sm" type="button" data-perm-allow="1">${esc(t("perm.allow"))}</button>
+        <button class="btn btn-sm" type="button" data-perm-allow="1" data-perm-remember="1">${esc(t("perm.allow_30"))}</button>
+        <button class="btn btn-sm danger" type="button" data-perm-allow="0">${esc(t("perm.deny"))}</button>
+      </div>
+    </div>`).join("");
+}
+
+async function onPermClick(e) {
+  const b = e.target.closest("[data-perm-allow]");
+  if (!b) return;
+  const id = b.closest("[data-perm]").dataset.perm;
+  const allow = b.dataset.permAllow === "1";
+  PERM.delete(id);
+  renderPermDock();
+  try {
+    await api("POST", "/api/folders/permission", { id, allow, remember: !!b.dataset.permRemember });
+  } catch (err) {
+    toast(err.message, "error");
+  }
+}
+
+FEATURE_EVENTS.permission = (ev, { key }) => {
+  PERM.set(ev.id, { ...ev, who: displayName((key && participantCfg(key)) || S.draft || {}) });
+  renderPermDock();
+};
+FEATURE_EVENTS.permission_wait = () => {};
+FEATURE_EVENTS.permission_done = (ev, { epoch }) => {
+  const p = PERM.get(ev.id);
+  PERM.delete(ev.id);
+  renderPermDock();
+  if (!ev.allow) chatNote(t("perm.denied_note"), epoch);
+  else if (p) chatNote(t("perm.allowed_note", { path: p.path }), epoch);
+};
+FEATURE_EVENTS.folders = (ev, { epoch }) => chatNote(t("fold.event", { text: ev.text }), epoch);
+
+// ── Online voice services (Settings → Voice) ───────────────────────────
+// Text-to-speech and speech-to-text by API (see app/core/voice_api.py).
+const VAPI = { st: null, edit: null, busy: false };
+
+async function loadVoiceApis() {
+  try {
+    VAPI.st = await api("GET", "/api/llm/voice-apis");
+  } catch (err) {
+    VAPI.st = VAPI.st || { providers: [], stt: "" };
+    toast(err.message, "error");
+  }
+  renderVoiceApiCard();
+}
+
+function vapiRowHtml(p) {
+  return `<div class="mm-row">
+    <div class="mm-main">
+      <div class="mm-name">${svgIcon("mic", 15)}<strong>${esc(p.name)}</strong>
+        <span class="badge">${esc(t(`vapi.kind_${p.kind}`))}</span>
+        ${p.has_key ? `<span class="badge good" title="${esc(t("prov.key_saved"))}">${svgIcon("shield", 11)}</span>` : `<span class="badge bad">${esc(t("vapi.no_key"))}</span>`}</div>
+      <div class="mm-meta">${esc(p.url)}</div>
+      <div class="mm-meta">${p.tts_model ? esc(t("vapi.speaks", { model: p.tts_model, n: p.voices.length })) : ""}${p.tts_model && p.stt_model ? " · " : ""}${p.stt_model ? esc(t("vapi.listens", { model: p.stt_model })) : ""}</div>
+    </div>
+    <div class="mm-acts">
+      <button class="btn btn-sm" type="button" data-vapi="test" data-id="${esc(p.id)}" ${VAPI.busy ? "disabled" : ""}>${esc(t("vapi.test"))}</button>
+      <button class="icon-btn" type="button" data-vapi="edit" data-id="${esc(p.id)}" title="${esc(t("prov.edit"))}" aria-label="${esc(t("prov.edit"))}">${svgIcon("pencil", 16)}</button>
+      <button class="icon-btn danger" type="button" data-vapi="delete" data-id="${esc(p.id)}" title="${esc(t("prov.delete"))}" aria-label="${esc(t("prov.delete"))}">${svgIcon("trash", 16)}</button>
+    </div>
+  </div>`;
+}
+
+function vapiFormHtml() {
+  const e = VAPI.edit;
+  const voices = e.voices.map((v) => (v.name && v.name !== v.id ? `${v.id} = ${v.name}` : v.id)).join("\n");
+  return `<form class="prov-form" id="vapi-form">
+    <div class="grid-2">
+      <div class="field"><label for="vapi-name">${esc(t("vapi.name"))}</label><input id="vapi-name" class="text-input" value="${esc(e.name)}" maxlength="60" required></div>
+      <div class="field"><label for="vapi-kind">${esc(t("vapi.kind"))}</label>
+        <select id="vapi-kind">${VAPI.st.kinds.map((k) => `<option value="${k}" ${k === e.kind ? "selected" : ""}>${esc(t(`vapi.kind_${k}`))}</option>`).join("")}</select></div>
+    </div>
+    <div class="field"><label for="vapi-url">${esc(t("vapi.url"))}</label><input id="vapi-url" class="text-input" value="${esc(e.url)}" spellcheck="false"><small>${esc(t(`vapi.url_help_${e.kind}`))}</small></div>
+    <div class="field"><label for="vapi-key">${esc(t("vapi.key"))}</label><input id="vapi-key" class="text-input" type="password" autocomplete="new-password" placeholder="${esc(e.has_key ? t("vapi.key_keep") : "")}"></div>
+    <div class="grid-2">
+      <div class="field"><label for="vapi-tts">${esc(t("vapi.tts_model"))}</label><input id="vapi-tts" class="text-input" value="${esc(e.tts_model)}" spellcheck="false"><small>${esc(t("vapi.model_help"))}</small></div>
+      <div class="field"><label for="vapi-stt">${esc(t("vapi.stt_model"))}</label><input id="vapi-stt" class="text-input" value="${esc(e.stt_model)}" spellcheck="false"><small>${esc(t("vapi.model_help"))}</small></div>
+    </div>
+    <div class="field"><label for="vapi-voices">${esc(t("vapi.voices"))}</label>
+      <textarea id="vapi-voices" rows="4" spellcheck="false">${esc(voices)}</textarea>
+      <small>${esc(t(`vapi.voices_help_${e.kind}`))}</small>
+      ${e.id && e.kind === "elevenlabs" ? `<button class="btn btn-sm" type="button" data-vapi="fetch">${esc(t("vapi.fetch"))}</button>` : ""}</div>
+    <div class="fold-acts">
+      <button class="btn btn-primary btn-sm" type="submit" ${VAPI.busy ? "disabled" : ""}>${esc(t("vapi.save"))}</button>
+      <button class="btn btn-sm" type="button" data-vapi="cancel">${esc(t("fold.cancel"))}</button>
+    </div>
+  </form>`;
+}
+
+function renderVoiceApiCard() {
+  const box = $("#voiceapi-card");
+  if (!box) return;
+  if (!isAdmin()) { box.hidden = true; return; }
+  if (!VAPI.st) {
+    box.innerHTML = `<div class="card-head"><div><h2>${esc(t("vapi.title"))}</h2></div></div><p class="note">…</p>`;
+    loadVoiceApis();
+    return;
+  }
+  const st = VAPI.st;
+  const listeners = st.providers.filter((p) => p.stt_model);
+  box.innerHTML = `
+    <div class="card-head"><div><h2>${esc(t("vapi.title"))}</h2><p>${esc(t("vapi.sub"))}</p></div>
+      ${VAPI.edit ? "" : `<button class="btn btn-sm" type="button" data-vapi="new">${svgIcon("plug", 14)} ${esc(t("vapi.add"))}</button>`}</div>
+    ${VAPI.edit ? vapiFormHtml() : `<div class="mm-list">${st.providers.map(vapiRowHtml).join("") || `<p class="empty">${esc(t("vapi.none"))}</p>`}</div>
+    <div class="field"><label for="vapi-listen">${esc(t("vapi.listen"))}</label>
+      <select id="vapi-listen"><option value="">${esc(t("vapi.listen_local"))}</option>
+        ${listeners.map((p) => `<option value="${esc(p.id)}" ${st.stt === p.id ? "selected" : ""}>${esc(p.name)} · ${esc(p.stt_model)}</option>`).join("")}</select>
+      <small>${esc(t("vapi.listen_help"))}</small></div>`}
+    <small class="note">${esc(t("vapi.privacy"))}</small>`;
+  box.onclick = onVoiceApiClick;
+  box.onsubmit = (e) => { e.preventDefault(); vapiSubmit(); };
+  box.onchange = (e) => {
+    if (e.target.id === "vapi-listen") vapiPut(st.providers, e.target.value);
+    else if (e.target.id === "vapi-kind" && VAPI.edit) {
+      vapiSync();
+      const k = e.target.value;
+      if (Object.values(st.default_urls).includes(VAPI.edit.url) || !VAPI.edit.url) VAPI.edit.url = st.default_urls[k];
+      VAPI.edit.tts_model = st.default_models[k].tts;
+      VAPI.edit.stt_model = st.default_models[k].stt;
+      VAPI.edit.voices = k === "openai" ? st.openai_voices.map((v) => ({ id: v, name: v })) : [];
+      renderVoiceApiCard();
+    }
+  };
+}
+
+function vapiSync() {
+  const e = VAPI.edit;
+  if (!e || !$("#vapi-name")) return;
+  e.name = $("#vapi-name").value.trim();
+  e.kind = $("#vapi-kind").value;
+  e.url = $("#vapi-url").value.trim();
+  e.api_key = $("#vapi-key").value.trim();
+  e.tts_model = $("#vapi-tts").value.trim();
+  e.stt_model = $("#vapi-stt").value.trim();
+  e.voices = $("#vapi-voices").value.split("\n").map((l) => l.trim()).filter(Boolean).map((l) => {
+    const [id, ...rest] = l.split("=");
+    return { id: id.trim(), name: rest.join("=").trim() || id.trim() };
+  });
+}
+
+const vapiPublic = (p) => ({ id: p.id, name: p.name, kind: p.kind, url: p.url, tts_model: p.tts_model,
+  stt_model: p.stt_model, voices: p.voices });
+
+async function vapiPut(list, stt) {
+  VAPI.busy = true;
+  try {
+    VAPI.st = await api("PUT", "/api/llm/voice-apis", { providers: list, stt: stt ?? VAPI.st.stt });
+    VAPI.edit = null;
+    toast(t("vapi.saved"), "ok");
+    await loadState();
+  } catch (err) {
+    toast(err.message, "error", 7000);
+  }
+  VAPI.busy = false;
+  renderVoiceApiCard();
+}
+
+async function vapiSubmit() {
+  vapiSync();
+  const e = VAPI.edit;
+  const list = VAPI.st.providers.map(vapiPublic);
+  if (!e.id) e.id = provId(e.name, new Set(list.map((p) => p.id)));
+  const item = { ...vapiPublic(e), api_key: e.api_key || "" };
+  const i = list.findIndex((p) => p.id === e.id);
+  if (i >= 0) list[i] = item; else list.push(item);
+  await vapiPut(list);
+}
+
+async function onVoiceApiClick(e) {
+  const b = e.target.closest("[data-vapi]");
+  if (!b) return;
+  const act = b.dataset.vapi;
+  const st = VAPI.st;
+  if (act === "new") {
+    VAPI.edit = { id: "", name: "OpenAI", kind: "openai", url: st.default_urls.openai, tts_model: st.default_models.openai.tts,
+      stt_model: st.default_models.openai.stt, voices: st.openai_voices.map((v) => ({ id: v, name: v })), has_key: false };
+    return renderVoiceApiCard();
+  }
+  if (act === "cancel") { VAPI.edit = null; return renderVoiceApiCard(); }
+  if (act === "edit") {
+    VAPI.edit = JSON.parse(JSON.stringify(st.providers.find((p) => p.id === b.dataset.id)));
+    return renderVoiceApiCard();
+  }
+  if (act === "delete") {
+    if (!confirm(t("vapi.delete_confirm"))) return;
+    const list = st.providers.filter((p) => p.id !== b.dataset.id).map(vapiPublic);
+    return vapiPut(list, st.stt === b.dataset.id ? "" : st.stt);
+  }
+  if (act === "fetch") {
+    vapiSync();
+    try {
+      const r = await api("POST", "/api/llm/voice-apis/voices", { id: VAPI.edit.id });
+      VAPI.edit.voices = r.voices;
+      toast(t("vapi.fetched", { n: r.voices.length }), "ok");
+    } catch (err) {
+      toast(err.message, "error", 7000);
+    }
+    return renderVoiceApiCard();
+  }
+  if (act === "test") {
+    VAPI.busy = true;
+    renderVoiceApiCard();
+    try {
+      const r = await api("POST", "/api/llm/voice-apis/test", { id: b.dataset.id });
+      const parts = [];
+      if (r.tts_ms != null) parts.push(t("vapi.test_tts", { ms: r.tts_ms }));
+      if (r.stt_ms != null) parts.push(t("vapi.test_stt", { ms: r.stt_ms, text: r.heard }));
+      toast(parts.join(" · ") || t("vapi.test_none"), "ok", 9000);
+    } catch (err) {
+      toast(err.message, "error", 9000);
+    }
+    VAPI.busy = false;
+    renderVoiceApiCard();
+  }
+}

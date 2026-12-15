@@ -137,6 +137,33 @@ def synthesize(text: str, voice: str, speed: float = 1.0, lang: str = "es", wait
     from app.voice.qwen_tts import speaks
     from app.voice.supersonictts import CONFIG, SYNTH_LOCK, _VARIATION_SELECTORS_RE, _numbers_to_words, trim_silence
 
+    from app.core import voice_api
+
+    if voice_api.is_api(voice):
+        p = voice_api.get_provider(voice_api.split(voice)[0]) or {}
+        key = (text, voice, p.get("tts_model", ""), round(float(speed), 2), lang, "")
+        with _tts_lock:
+            if key in _tts_cache:
+                _tts_cache.move_to_end(key)
+                log("voice", f"cached, no regeneration: «{_short(text)}»")
+                return _tts_cache[key]
+        try:
+            t0 = time.time()
+            data = voice_api.synthesize(voice, _VARIATION_SELECTORS_RE.sub("", text).strip(), speed, lang)
+            log("voice", f"{voice} [{lang}] by API in {time.time() - t0:.2f}s «{_short(text)}»")
+            with _tts_lock:
+                _tts_cache[key] = data
+                while len(_tts_cache) > _TTS_CACHE_SIZE:
+                    _tts_cache.popitem(last=False)
+            return data
+        except Exception as e:  # noqa: BLE001 — without the service, the local voice speaks
+            log("voice", f"voice service unavailable for {voice} ({e}); using local voice M5", "warn")
+            if info is not None:
+                info["stand_in"] = True
+            if wait:
+                raise
+            return synthesize(text, "M5", speed, lang, info=info)
+
     custom = voice_settings.get_voice(voice) if voice_settings.is_qwen(voice) else None
     tone = " ".join(str(tone or "").split())[:120] if voice_settings.supports_tone(voice) else ""
     key = (text, voice, custom["stamp"] if custom else "", round(float(speed), 2), lang, tone)
@@ -206,9 +233,18 @@ def ensure_preview(lang: str, voice: str) -> str:
     voces clonadas van en config/custom_voices/previews/<lang>/ (fuera de
     git) y llevan la marca de la voz en el nombre (si se cambia el audio o el
     texto de referencia, se genera otra)."""
-    from app.core import voice_settings
+    from app.core import voice_api, voice_settings
 
-    if voice_settings.is_preset(voice):
+    if voice_api.is_api(voice):
+        import hashlib
+
+        pid, vid = voice_api.split(voice)
+        p = voice_api.get_provider(pid)
+        if not p or voice not in voice_api.voice_codes():
+            raise FileNotFoundError(voice)
+        stamp = hashlib.sha1(f"{p['kind']}|{p['url']}|{p['tts_model']}|{vid}".encode()).hexdigest()[:10]
+        path = os.path.join(CUSTOM_PREVIEWS_DIR, lang, f"api-{pid}-{re.sub(r'[^A-Za-z0-9_-]', '_', vid)}_{stamp}.wav")
+    elif voice_settings.is_preset(voice):
         # Predefined Qwen3-TTS speakers: generated here (not shipped), next to
         # the cloned ones; the model size is in the name (each size sounds different).
         from app.voice.qwen_tts import engine
@@ -268,8 +304,40 @@ def _ensure_stt():
 def load_stt() -> None:
     """Carga Whisper ya (la escucha manos libres lo hace al arrancar, para
     que la primera frase no espere la carga)."""
+    from app.core import voice_api
+
+    if voice_api.stt_provider():
+        return  # a service listens: Whisper only loads if it fails
     with _stt_lock:
         _ensure_stt()
+
+
+def _wav16k(audio) -> bytes:
+    from app.voice import stt_whisper
+
+    buf = io.BytesIO()
+    sf.write(buf, np.asarray(audio, dtype=np.float32), stt_whisper.CONFIG["samplerate"], format="WAV", subtype="PCM_16")
+    return buf.getvalue()
+
+
+def _api_transcribe(audio, languages, hint, source: str):
+    """(text, language) from the speech-to-text service, or None (no service,
+    or it failed: then Whisper listens)."""
+    from app.core import voice_api
+    from app.voice import stt_whisper
+
+    p = voice_api.stt_provider()
+    if not p:
+        return None
+    try:
+        t0 = time.time()
+        text, lang = voice_api.transcribe(_wav16k(audio), languages or pipeline_languages(), hint, p)
+    except Exception as e:  # noqa: BLE001
+        log(source, f"speech-to-text service {p['name']} failed ({e}); using Whisper", "warn")
+        return None
+    log(source, f"{len(audio) / stt_whisper.CONFIG['samplerate']:.1f}s of audio → [{lang}] «{_short(text) or '(empty)'}» "
+                f"in {time.time() - t0:.2f}s — {p['name']} ({p['stt_model']})")
+    return text, lang
 
 
 def transcribe_array(audio, languages, hint: str = None, source: str = "stt") -> tuple:
@@ -279,6 +347,9 @@ def transcribe_array(audio, languages, hint: str = None, source: str = "stt") ->
     en que va la conversación (desempata si Whisper duda)."""
     from app.voice import stt_whisper
 
+    remote = _api_transcribe(audio, languages, hint, source)
+    if remote is not None:
+        return remote[0], remote[1], True
     with _stt_lock:
         stt = _ensure_stt()
         t0 = time.time()
@@ -317,6 +388,10 @@ def probe_speech(data: bytes, languages, hint: str = None, skip: float = 0.0) ->
         return {"text": "", "lang": None, "real": False}
     if len(audio) < 0.2 * rate:
         return {"text": "", "lang": None, "real": False}
+    remote = _api_transcribe(audio, languages, hint, "stt")
+    if remote is not None:
+        real = len(re.findall(r"\w+", remote[0])) >= 1 and len(remote[0]) >= 2
+        return {"text": remote[0] if real else "", "lang": remote[1], "real": real}
     with _stt_lock:
         stt = _ensure_stt()
         stt.quality.clear()
@@ -355,6 +430,10 @@ def transcribe_file(data: bytes, name: str = "") -> tuple:
     rate = stt_whisper.CONFIG["samplerate"]
     audio = decode_audio(io.BytesIO(data), sampling_rate=rate)
     seconds = len(audio) / rate
+    if seconds <= 600:  # services cap uploads at ~25 MB (10 min of 16 kHz WAV is ~19 MB)
+        remote = _api_transcribe(audio, [], None, "attachment")
+        if remote is not None:
+            return remote[0], remote[1], seconds
     with _stt_lock:
         stt = _ensure_stt()
         stt._load()
@@ -916,7 +995,11 @@ def preload(name: str, voice: bool = True) -> None:
     if not voice:
         return
     v = cfg["voice"]
-    if voice_settings.is_custom(v) or voice_settings.is_preset(v):
+    from app.core import voice_api
+
+    if voice_api.is_api(v):
+        pass  # spoken by a service: nothing to load here
+    elif voice_settings.is_custom(v) or voice_settings.is_preset(v):
         kind = "preset" if voice_settings.is_preset(v) else "clone"
         if engine().warm_up_async(kind):
             log("startup", f"warming up Qwen3-TTS ({engine().model_name(kind)}) for {label}")
