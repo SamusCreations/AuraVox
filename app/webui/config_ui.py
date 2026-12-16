@@ -65,6 +65,7 @@ from app.voice import wake_word_utils as ww
 from app.webui import chat_runtime, chat_store, dev_reload, file_store, i18n, model_updates, network, ollama_update
 from app.webui import profiles
 from app.core import skills
+from app.skills import artifacts as skill_artifacts
 from app.skills import folders as skill_folders
 from app.skills import knowledge, lists, memory, reminders, routines
 from app.webui import notify
@@ -797,15 +798,22 @@ def models_api(method: str, path: str, data: dict, query: dict):
             # The folder library the assistants can use (app/skills/folders.py).
             if method == "PUT":
                 try:
-                    saved = skill_folders.save(data.get("folders"))
+                    if "folders" in data:
+                        saved = skill_folders.save(data.get("folders"))
+                        server_log.log("folders", "library: " + (", ".join(
+                            f"{f['label']} ({f['access']}, {f['roles']})" for f in saved) or "empty"))
+                    if isinstance(data.get("settings"), dict):
+                        st = skill_folders.save_settings(data["settings"])
+                        server_log.log("folders", f"commands: {st['commands']}; artifacts in {st['artifacts_dir']}")
                 except FileNotFoundError as e:
                     raise store.ConfigError(tr("folder_missing", path=e), status=400)
                 except PermissionError as e:
                     raise store.ConfigError(tr("folder_blocked", path=e), status=400)
-                server_log.log("folders", "library: " + (", ".join(f"{f['label']} ({f['access']}, {f['roles']})"
-                                                                   for f in saved) or "empty"))
+                except (OSError, ValueError) as e:  # bad path for the artifacts folder
+                    raise store.ConfigError(tr("folder_missing", path=getattr(e, "filename", None) or e), status=400)
             return {"folders": skill_folders.load(), "levels": list(skill_folders.LEVELS),
-                    "roles": list(skill_folders.ROLES)}
+                    "roles": list(skill_folders.ROLES), "settings": skill_folders.settings(),
+                    "command_modes": list(skill_folders.COMMAND_MODES)}
         if method == "GET" and path == "/api/llm/folders/browse":
             try:
                 return skill_folders.browse(q("path"))
@@ -1321,6 +1329,31 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _artifact(self, aid: str, query: dict) -> None:
+        """A file an assistant saved (app/skills/artifacts.py), for its owner
+        (or an admin). Web pages and SVG run sandboxed: own origin, no
+        access to AuraVox's session or API."""
+        if self._sess.get("guest"):
+            return self._send_json({"error": tr("role_forbidden")}, 403)
+        a = skill_artifacts.get(aid, self._owner(), self._sess.get("role") == "admin")
+        if not a:
+            return self._send_json({"error": tr("not_found")}, 404)
+        with open(a["path"], "rb") as f:
+            body = f.read()
+        ext = a["name"].rsplit(".", 1)[-1].lower()
+        if query.get("raw", [""])[0] == "1" or ext not in ("html", "htm", "svg", "png", "jpg", "jpeg", "gif", "webp"):
+            ctype = "text/plain; charset=utf-8"
+        else:
+            ctype = mimetypes.guess_type(a["name"])[0] or "application/octet-stream"
+            if ctype.startswith("text/"):
+                ctype += "; charset=utf-8"
+        headers = {"Content-Security-Policy": "sandbox allow-scripts allow-forms allow-modals allow-popups"}
+        if query.get("download", [""])[0] == "1":
+            from urllib.parse import quote
+
+            headers["Content-Disposition"] = f"attachment; filename*=UTF-8''{quote(a['name'])}"
+        self._send_bytes(body, ctype, cache="no-cache", headers=headers)
+
     def _send_json(self, obj, status: int = 200) -> None:
         self._send_bytes(json.dumps(obj, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8", status)
 
@@ -1412,6 +1445,9 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send_json({"error": tr("tts_failed", error=e)}, 500)
                 custom = os.path.realpath(preview).startswith(os.path.realpath(chat_runtime.CUSTOM_PREVIEWS_DIR) + os.sep)
                 return self._send_file(preview, chat_runtime.CUSTOM_PREVIEWS_DIR if custom else chat_runtime.PREVIEWS_DIR)
+            m = re.fullmatch(r"/api/artifacts/(a[0-9a-f]{12})", path)
+            if m:
+                return self._artifact(m.group(1), parse_qs(urlsplit(self.path).query))
             if path == "/api/state":
                 return self._send_json(self._state())
             if path == "/api/voices/qwen-download":

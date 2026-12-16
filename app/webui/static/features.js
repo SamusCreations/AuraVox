@@ -4232,7 +4232,7 @@ function ctxMeterHtml() {
       <p class="ctx-note">${esc(t(cls === "bad" ? "ctx.note_full" : "ctx.note"))}</p>`;
   }
   return `<summary class="icon-btn ctx-ring ${cls}" aria-label="${esc(label)}" title="${esc(label)}">${ring}</summary>
-    <div class="menu-pop ctx-pop"><h3>${esc(t("ctx.title"))}</h3>${body}</div>`;
+    <div class="menu-pop up ctx-pop"><h3>${esc(t("ctx.title"))}</h3>${body}</div>`;
 }
 
 function refreshCtxMeter() {
@@ -4314,6 +4314,8 @@ async function loadFolders() {
     const r = await api("GET", "/api/llm/folders");
     FOLD.list = r.folders;
     FOLD.levels = r.levels;
+    FOLD.settings = r.settings;
+    FOLD.modes = r.command_modes;
   } catch (err) {
     FOLD.list = FOLD.list || [];
     toast(err.message, "error");
@@ -4367,13 +4369,24 @@ function renderFoldersCard() {
       ${FOLD.browse ? "" : `<button class="btn btn-sm" type="button" data-fold="add">${svgIcon("folder", 14)} ${esc(t("fold.add"))}</button>`}</div>
     ${FOLD.browse ? folderBrowseHtml() : ""}
     <div class="mm-list">${FOLD.list.map(folderRowHtml).join("") || `<p class="empty">${esc(t("fold.none"))}</p>`}</div>
-    <small class="note">${esc(t("fold.note"))}</small>`;
+    <small class="note">${esc(t("fold.note"))}</small>
+    <div class="fold-settings">
+      <div class="field"><label for="fold-cmds">${esc(t("fold.commands"))}</label>
+        <select id="fold-cmds">${(FOLD.modes || ["off", "ask", "auto"]).map((v) => `<option value="${v}" ${FOLD.settings?.commands === v ? "selected" : ""}>${esc(t(`fold.cmd_${v}`))}</option>`).join("")}</select>
+        <small>${esc(t(`fold.cmd_${FOLD.settings?.commands || "off"}_help`))}</small></div>
+      <div class="field"><label for="fold-art">${esc(t("fold.artifacts"))}</label>
+        <div class="fold-path"><input id="fold-art" class="text-input" value="${esc(FOLD.settings?.artifacts_dir || "")}" spellcheck="false" autocomplete="off">
+          <button class="btn btn-sm" type="button" data-fold="art-pick">${esc(t("fold.browse"))}</button></div>
+        <small>${esc(t("fold.artifacts_help"))}</small></div>
+    </div>`;
   box.onclick = onFolderClick;
   box.onchange = (e) => {
     const el = e.target;
     if (el.dataset.foldAccess) FOLD.list[+el.dataset.foldAccess].access = el.value;
     else if (el.dataset.foldRoles) FOLD.list[+el.dataset.foldRoles].roles = el.value;
     else if (el.dataset.foldLabel) FOLD.list[+el.dataset.foldLabel].label = el.value.trim();
+    else if (el.id === "fold-cmds") return foldersSettings({ commands: el.value });
+    else if (el.id === "fold-art") return foldersSettings({ artifacts_dir: el.value.trim() });
     else return;
     foldersSave();
   };
@@ -4396,8 +4409,15 @@ async function onFolderClick(e) {
   if (!b) return;
   const act = b.dataset.fold;
   if (act === "add") return folderBrowse("");
-  if (act === "cancel") { FOLD.browse = null; return renderFoldersCard(); }
+  if (act === "cancel") { FOLD.browse = null; FOLD.pickFor = null; return renderFoldersCard(); }
   if (act === "go") return folderBrowse($("#fold-path").value.trim());
+  if (act === "art-pick") { FOLD.pickFor = "artifacts"; return folderBrowse(FOLD.settings?.artifacts_dir || ""); }
+  if (act === "pick" && FOLD.pickFor === "artifacts") {
+    FOLD.pickFor = null;
+    const dir = FOLD.browse.path;
+    FOLD.browse = null;
+    return foldersSettings({ artifacts_dir: dir });
+  }
   if (act === "pick") {
     FOLD.list.push({ path: FOLD.browse.path, label: "", access: "ask", roles: "admin" });
     FOLD.browse = null;
@@ -4407,6 +4427,17 @@ async function onFolderClick(e) {
     FOLD.list.splice(+b.dataset.i, 1);
     return foldersSave();
   }
+}
+
+async function foldersSettings(changes) {
+  try {
+    const r = await api("PUT", "/api/llm/folders", { settings: changes });
+    FOLD.settings = r.settings;
+    toast(t("fold.saved"), "ok");
+  } catch (err) {
+    toast(err.message, "error", 7000);
+  }
+  renderFoldersCard();
 }
 
 async function foldersSave() {
@@ -4662,3 +4693,91 @@ async function onVoiceApiClick(e) {
     renderVoiceApiCard();
   }
 }
+
+// ── Artifacts: files the assistant saved, with a preview in the chat ───
+// (see app/skills/artifacts.py; GET /api/artifacts/<id> serves them, web
+// pages sandboxed on their own origin).
+const ART_TEXT = new Set(["txt", "md", "py", "js", "ts", "json", "csv", "css", "xml", "yaml", "yml", "ps1", "bat", "cmd",
+  "sh", "sql", "ini", "toml", "log", "java", "c", "cpp", "h", "cs", "go", "rs", "rb", "php", "lua", "kt", "swift", "r", "tex"]);
+const ART_FRAME = new Set(["html", "htm", "svg"]);
+const ART_IMG = new Set(["png", "jpg", "jpeg", "gif", "webp"]);
+const ART_CACHE = new Map();
+const artSize = (b) => (!b ? "" : b < 1024 ? `${b} B` : b < 1024 ** 2 ? `${(b / 1024).toFixed(1)} KB` : `${(b / 1024 ** 2).toFixed(1)} MB`);
+
+FEATURE_EVENTS.artifact = (ev, { key, epoch }) => {
+  if (epoch !== CHAT.epoch) return;
+  CHAT.messages.push({ role: "artifact", data: { id: ev.id, name: ev.name, size: ev.size, ext: ev.ext, where: ev.where,
+    speaker: key, open: true, v: Date.now() } });
+  ART_CACHE.delete(ev.id);
+  renderChatLog();
+  persistChat();
+};
+
+function artPreviewHtml(d) {
+  const url = `/api/artifacts/${encodeURIComponent(d.id)}?v=${d.v || ""}`;
+  if (ART_IMG.has(d.ext) || d.ext === "svg") return `<img class="art-img" src="${esc(url)}" alt="${esc(d.name)}">`;
+  const cached = ART_CACHE.get(d.id);
+  if (cached == null) {
+    ART_CACHE.set(d.id, false);
+    fetch(`${url}&raw=1`).then((r) => (r.ok ? r.text() : Promise.reject(new Error(r.status))))
+      .then((text) => { ART_CACHE.set(d.id, text); renderChatLog(); })
+      .catch(() => { ART_CACHE.set(d.id, ""); renderChatLog(); });
+    return `<p class="note">…</p>`;
+  }
+  if (cached === false) return `<p class="note">…</p>`;
+  if (!cached) return `<p class="note">${esc(t("art.missing"))}</p>`;
+  // Web page: srcdoc in a sandbox without allow-same-origin (its own opaque
+  // origin: no cookies, no AuraVox API, no access to this page).
+  if (ART_FRAME.has(d.ext)) {
+    return `<iframe class="art-frame" srcdoc="${esc(cached)}" sandbox="allow-scripts allow-forms allow-modals allow-popups" title="${esc(d.name)}"></iframe>`;
+  }
+  if (d.ext === "md") return `<div class="art-md md">${renderMarkdown(cached)}</div>`;
+  return `<pre class="art-code"><code>${esc(cached.length > 200000 ? `${cached.slice(0, 200000)}\n…` : cached)}</code></pre>`;
+}
+
+FEATURE_ROLES.artifact = (m, i) => {
+  const d = m.data || {};
+  const url = `/api/artifacts/${encodeURIComponent(d.id)}`;
+  const canPreview = ART_FRAME.has(d.ext) || ART_IMG.has(d.ext) || ART_TEXT.has(d.ext);
+  return `<div class="msg art-card" data-art="${i}">
+    <div class="art-head">${svgIcon(ART_FRAME.has(d.ext) ? "globe" : ART_TEXT.has(d.ext) ? "code" : "file", 18)}
+      <div class="art-title"><strong>${esc(d.name)}</strong><small title="${esc(d.where || "")}">${esc(artSize(d.size))} · ${esc(d.where || "")}</small></div>
+      <div class="art-acts">
+        ${canPreview ? `<button class="btn btn-sm" type="button" data-art-toggle="${i}">${esc(t(d.open ? "art.hide" : "art.preview"))}</button>` : ""}
+        ${ART_FRAME.has(d.ext) ? `<a class="btn btn-sm" href="${esc(url)}" target="_blank" rel="noopener">${esc(t("art.open"))}</a>` : ""}
+        <a class="btn btn-sm" href="${esc(url)}?download=1" download="${esc(d.name)}">${esc(t("art.download"))}</a>
+      </div></div>
+    ${d.open && canPreview ? `<div class="art-preview">${artPreviewHtml(d)}</div>` : ""}
+  </div>`;
+};
+
+document.addEventListener("click", (e) => {
+  const b = e.target.closest("[data-art-toggle]");
+  if (!b || typeof CHAT === "undefined") return;
+  const m = CHAT.messages[+b.dataset.artToggle];
+  if (!m?.data) return;
+  m.data.open = !m.data.open;
+  renderChatLog();
+  persistChat();
+});
+
+// ── Commands the assistant ran (app/skills/commands.py) ────────────────
+FEATURE_EVENTS.command = (ev, { key, epoch }) => {
+  if (epoch !== CHAT.epoch) return;
+  CHAT.messages.push({ role: "cmd", data: { shell: ev.shell, command: ev.command, folder: ev.folder, exit: ev.exit,
+    seconds: ev.seconds, timeout: ev.timeout, output: ev.output, speaker: key } });
+  renderChatLog();
+  persistChat();
+};
+
+FEATURE_ROLES.cmd = (m) => {
+  const d = m.data || {};
+  const ok = !d.timeout && d.exit === 0;
+  const status = d.timeout ? t("cmd.timeout") : t("cmd.exit", { code: d.exit, s: d.seconds });
+  return `<details class="msg cmd-card ${ok ? "ok" : "bad"}">
+    <summary>${svgIcon("code", 15)}<code class="cmd-line">${esc(d.shell === "cmd" ? "cmd" : "PS")}&gt; ${esc(d.command)}</code>
+      <span class="badge ${ok ? "good" : "bad"}">${esc(status)}</span></summary>
+    <div class="cmd-meta">${esc(t("cmd.folder", { folder: d.folder || "" }))}</div>
+    <pre class="cmd-out">${esc(d.output || t("cmd.no_output"))}</pre>
+  </details>`;
+};

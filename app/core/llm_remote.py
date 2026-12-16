@@ -297,6 +297,8 @@ def _openai_request(p, name, body):
         req["top_p"] = opts["top_p"]
     if opts.get("num_predict"):
         req["max_tokens"] = opts["num_predict"]
+    if isinstance(body.get("think"), str):  # the assistant's effort (reasoning models)
+        req["reasoning_effort"] = body["think"]
     fmt = body.get("format")
     if body.get("tools") and not fmt:
         req["tools"] = body["tools"]
@@ -681,6 +683,8 @@ def post(url, json=None, stream=False, timeout=120, **kw):  # noqa: A002 — mir
     model = body.get("model")
     if not is_remote(model):
         if _is_ollama_llm(url):
+            if isinstance(body.get("think"), str) and "gpt-oss" not in str(model).lower():
+                body = {**body, "think": True}  # Ollama: levels only for gpt-oss; on/off for the rest
             if body.get("keep_alive") not in (0, "0", "0s"):
                 from app.core import context_window
 
@@ -688,6 +692,8 @@ def post(url, json=None, stream=False, timeout=120, **kw):  # noqa: A002 — mir
             r = _local_engine(body, stream, timeout)
             if r is not None:
                 return r
+            if body.get("think"):  # Ollama answers (llama.cpp's template adds the token itself)
+                body = _gemma4_think(body, model)
         return requests.post(url, json=body, stream=stream, timeout=timeout, **kw)
     if not body.get("messages"):
         # keep_alive: 0 / preload requests: nothing to do for remote models.
@@ -710,6 +716,23 @@ def _fallback(model, why) -> None:
         from app.core import llama_cpp
 
         llama_cpp.log(f"{model}: answered by Ollama instead ({why})", "warn")
+
+
+def _gemma4_think(body: dict, model) -> dict:
+    """Gemma 4 on Ollama ignores "think": it reasons only when the system
+    prompt starts with <|think|> (ai.google.dev/gemma/docs/core/prompt-formatting-gemma4).
+    Ollama then returns the reasoning apart, in message.thinking."""
+    name = str(model or "").lower()
+    if "gemma4" not in name and "gemma-4" not in name:
+        return body
+    msgs = list(body.get("messages") or [])
+    if msgs and msgs[0].get("role") == "system":
+        if str(msgs[0].get("content") or "").startswith("<|think|>"):
+            return body
+        msgs[0] = {**msgs[0], "content": "<|think|>\n" + str(msgs[0].get("content") or "")}
+    else:
+        msgs.insert(0, {"role": "system", "content": "<|think|>"})
+    return {**body, "messages": msgs}
 
 
 def _local_engine(body, stream, timeout):

@@ -61,14 +61,67 @@ _grants = {}    # (owner, folder id) → until (allow changes without asking)
 
 # ── The library ────────────────────────────────────────────────────────
 
-def load() -> list:
+def _read_json() -> dict:
     try:
         with open(FOLDERS_JSON, encoding="utf-8") as f:
             data = json.load(f)
     except (OSError, ValueError):
-        return []
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write_json(changes: dict) -> None:
+    with _lock:
+        data = {**_read_json(), **changes}
+        os.makedirs(os.path.dirname(FOLDERS_JSON), exist_ok=True)
+        tmp = FOLDERS_JSON + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, FOLDERS_JSON)
+
+
+# Commands (app/skills/commands.py): "off" (default), "ask" (every command
+# waits for the user's OK) or "auto" (no asking in "full" folders; the rest ask).
+COMMAND_MODES = ("off", "ask", "auto")
+
+
+def default_artifacts_dir() -> str:
+    return os.path.join(os.path.expanduser("~"), "Documents", "AuraVox")
+
+
+def settings() -> dict:
+    """Commands mode and the folder where artifacts are saved (app/skills/artifacts.py)."""
+    data = _read_json()
+    mode = data.get("commands") if data.get("commands") in COMMAND_MODES else "off"
+    art = data.get("artifacts_dir") if isinstance(data.get("artifacts_dir"), str) and data.get("artifacts_dir") else ""
+    return {"commands": mode, "artifacts_dir": art or default_artifacts_dir(), "artifacts_default": not art}
+
+
+def save_settings(changes: dict) -> dict:
+    out = {}
+    if "commands" in changes:
+        if changes["commands"] not in COMMAND_MODES:
+            raise ValueError(f"invalid commands mode: {changes['commands']!r}")
+        out["commands"] = changes["commands"]
+    if "artifacts_dir" in changes:
+        raw = os.path.expandvars(os.path.expanduser(str(changes["artifacts_dir"] or "").strip().strip('"')))
+        if raw:
+            if not os.path.isabs(raw):
+                raise ValueError(f"not a full path: {raw}")
+            full = os.path.realpath(os.path.abspath(raw))
+            if _blocked(_real(full)):
+                raise PermissionError(full)
+            os.makedirs(full, exist_ok=True)
+            raw = full
+        out["artifacts_dir"] = raw
+    if out:
+        _write_json(out)
+    return settings()
+
+
+def load() -> list:
     out = []
-    for x in (data.get("folders") if isinstance(data, dict) else None) or []:
+    for x in _read_json().get("folders") or []:
         if (isinstance(x, dict) and ID_RE.match(str(x.get("id") or "")) and x.get("access") in LEVELS
                 and x.get("roles") in ROLES and isinstance(x.get("path"), str)):
             out.append(x)
@@ -124,12 +177,7 @@ def save(folders: list) -> list:
     for c in clean:  # labels name folders for the model: keep them unique
         if labels.count(c["label"].lower()) > 1:
             c["label"] = f"{c['label']}-{c['id'][1:4]}"
-    with _lock:
-        os.makedirs(os.path.dirname(FOLDERS_JSON), exist_ok=True)
-        tmp = FOLDERS_JSON + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"folders": clean}, f, ensure_ascii=False, indent=1)
-        os.replace(tmp, FOLDERS_JSON)
+    _write_json({"folders": clean})
     return clean
 
 
@@ -217,17 +265,18 @@ def _needs_ok(folder: dict, action: str) -> bool:
     return level == "ask" or (level == "edit" and action not in _EDIT_ACTIONS)
 
 
-def _ask(ctx, folder: dict, action: str, shown: str, detail: str) -> bool:
+def _ask(ctx, folder: dict, action: str, shown: str, detail: str, scope: str = "") -> bool:
     """Waits for the user's answer in the page (POST /api/folders/permission).
-    No page (hands-free voice from the server) → no."""
-    key = (ctx.owner, folder["id"])
+    No page (hands-free voice from the server) → no. `scope`: what an
+    "allow 30 min" covers ("" = file changes, "cmd:" = commands) in that folder."""
+    key = (ctx.owner, scope + folder["id"])
     with _lock:
         if _grants.get(key, 0) > time.time():
             return True
     if not getattr(ctx, "interactive", False):
         return False
     rid = secrets.token_hex(8)
-    entry = {"event": threading.Event(), "allow": None, "owner": ctx.owner, "folder": folder["id"]}
+    entry = {"event": threading.Event(), "allow": None, "owner": ctx.owner, "folder": scope + folder["id"]}
     with _lock:
         _pending[rid] = entry
     try:

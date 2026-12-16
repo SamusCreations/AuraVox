@@ -773,6 +773,7 @@ def chat(cfg: dict, shared_context: str, history: list, reply_lang: str, on_tool
         assistant_name=label,
         on_text=timed_text if on_text else None,
         dynamic_context=dynamic_context,
+        effort=cfg.get("effort", "off"),
     )
     shown = f", first token at {first['at']:.1f}s" if "at" in first else ""
     log("chat", f"{label} → reply in {time.time() - t0:.1f}s{shown} ({len(reply.split())} words): «{_short(reply, 90)}»")

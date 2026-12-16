@@ -547,6 +547,13 @@ The Web UI uses the **"Aura"** design: a minimalist, mobile-first layout inspire
 
 ## 10. Change Notes
 
+### Commands, artifacts and reasoning effort (`feature/comandos-artefactos`)
+
+- **Commands** (Shared settings → Plugins → Folder library → Commands): the assistants can run PowerShell or cmd commands for administrators, in a library folder. *Off* by default; *Always ask* shows a card with the exact command and folder; *No asking in full-control folders* runs there freely and asks elsewhere. Never in read-only folders. The chat shows each command with its exit code and output.
+- **Artifacts**: when you explicitly ask for a file (an .html page, a .py script, a .txt…), the assistant saves it instead of pasting it, in the artifacts folder (same card, default Documents\AuraVox) or in the library folder you name. The chat shows it with a preview (web pages run sandboxed), Open and Download.
+- **Reasoning effort** (assistant → Behavior): Off, Low, Medium, High for models that can reason. Ollama turns reasoning on or off (levels for gpt-oss), llama.cpp limits the reasoning tokens per level, OpenAI-compatible APIs get `reasoning_effort`.
+- **Chat bar**: the text/voice switch and the context ring sit next to the send button (under the microphone in voice mode); the header no longer shows the model name.
+
 ### Folder library and voice services by API (`feature/carpetas-y-voz-api`)
 
 - **Folder library** (Shared settings → Plugins → Folder library): pick folders of this PC that every assistant can use, each with a permission level like a coding agent's modes: *Read only*, *Ask before changing* (each change shows a card with Allow / Allow 30 min / Don't allow), *Edit without asking* (move, rename and delete still ask) and *Full control*. Each folder is for administrators only or for every profile (never the guest), and an assistant can be left out (assistant → Behavior). The assistants list, read (text, code, Word, Excel, PowerPoint, OpenDocument…), search, create, edit, move, copy and delete (to the Recycle Bin) only inside those folders; AuraVox's own configuration is never reachable.

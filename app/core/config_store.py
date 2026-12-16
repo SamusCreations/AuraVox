@@ -46,9 +46,10 @@ KNOWN_FIELDS = {
     "top_k", "top_p", "max_history", "max_tool_rounds", "search_announcement",
     "fallback_message", "personality", "wake_word", "push_to_talk_key", "color", "think_pause",
     "owner", "shared", "expressiveness", "phrases", "voice_emotion", "active_listening", "context",
-    "folder_access",
+    "folder_access", "effort",
 }
 EXPRESSIVENESS_LEVELS = ("none", "some", "lots")
+EFFORT_LEVELS = ("off", "low", "medium", "high")  # razonamiento (ver assistant_common.ask_with_tools)
 DEFAULT_EXPRESSIVENESS = "lots"
 
 
@@ -164,6 +165,7 @@ def assistant_view(name: str, section) -> dict:
         "voice_emotion": parse_bool(s.get("voice_emotion"), False),
         "active_listening": parse_bool(s.get("active_listening"), True),
         "folder_access": parse_bool(s.get("folder_access"), True),
+        "effort": s.get("effort") if s.get("effort") in EFFORT_LEVELS else "off",
         "phrases": _phrases(s.get("phrases"), s.get("search_announcement"), s.get("fallback_message")),
         "owner": _owner(s.get("owner")),
         "shared": parse_bool(s.get("shared"), True),
@@ -234,6 +236,7 @@ def validate_assistant(data: dict, taken_names: set, languages: list, taken_keys
     out["voice_emotion"] = parse_bool(data.get("voice_emotion"), False)
     out["active_listening"] = parse_bool(data.get("active_listening"), True)
     out["folder_access"] = parse_bool(data.get("folder_access"), True)
+    out["effort"] = data.get("effort") if data.get("effort") in EFFORT_LEVELS else "off"
     out["phrases"] = _phrases(data.get("phrases"), data.get("search_announcement"), data.get("fallback_message"))
     try:
         ctx = int(float(data.get("context") or 0))
@@ -400,6 +403,8 @@ def _emit_assistant(a: dict) -> list:
     lines.append(f"  active_listening: {'true' if a.get('active_listening', True) else 'false'}")
     if a.get("folder_access", True) is False:
         lines.append("  folder_access: false")
+    if a.get("effort", "off") != "off":
+        lines.append(f"  effort: {a['effort']}")
     # Un objeto JSON es un mapeo YAML válido (en una línea por tipo).
     phrases = a.get("phrases") or _phrases(None)
     lines.append("  phrases:")

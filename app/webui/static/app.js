@@ -539,6 +539,7 @@ function newDraft() {
     expressiveness: "lots",
   active_listening: true,
   folder_access: true,
+  effort: "off",
     voice_emotion: false,
     fallback_message: t("new.fallback"),
     personality: personalityTemplate(""),
@@ -830,6 +831,22 @@ function contextField() {
       <option value="0" ${cur ? "" : "selected"}>${esc(t("beh.context_default", { n: n(C.default) }))}</option>
       ${opts.map((v) => `<option value="${v}" ${cur === v ? "selected" : ""}>${esc(t("beh.context_tokens", { n: n(v) }))}</option>`).join("")}
     </select><small>${esc(t("beh.context_help"))}</small><div class="err" data-err="context"></div></div>`;
+}
+
+// Reasoning effort ("off" by default): only with models that can think
+// (Ollama capability "thinking", or OpenAI-compatible APIs).
+function effortField() {
+  const d = S.draft;
+  const model = String(d.base_model || "");
+  const caps = modelCaps(model);
+  const remote = model.startsWith("@");
+  const can = remote || caps == null || caps.includes("thinking");
+  const levels = remote || model.toLowerCase().includes("gpt-oss") || S.models?.engine === "llamacpp";
+  const note = !can ? t("beh.effort_no") : !levels ? t("beh.effort_onoff") : remote ? t("beh.effort_remote") : "";
+  return `<div class="field" data-wrap="effort"><label for="f-effort">${esc(t("beh.effort"))}</label>
+    <select id="f-effort" data-field="effort" ${can ? "" : "disabled"}>
+      ${["off", "low", "medium", "high"].map((v) => `<option value="${v}" ${(d.effort || "off") === v ? "selected" : ""}>${esc(t(`beh.effort_${v}`))}</option>`).join("")}
+    </select><small>${esc(t("beh.effort_help"))}${note ? ` ${esc(note)}` : ""}</small></div>`;
 }
 
 function behaviorField({ field, min, max, step, sliderMax, int = false }) {
@@ -1250,6 +1267,7 @@ function behaviorSection() {
       ${behaviorField({ field: "think_pause", min: L.think_pause.min, max: L.think_pause.max, step: 0.25 })}
     </div>
     ${contextField()}
+    ${effortField()}
     <div class="field" data-wrap="expressiveness"><label for="f-expressiveness">${esc(t("beh.expressiveness"))}</label>
       <select id="f-expressiveness" data-field="expressiveness">
         ${["none", "some", "lots"].map((v) => `<option value="${v}" ${(d.expressiveness || "lots") === v ? "selected" : ""}>${esc(t(`beh.expr_${v}`))}</option>`).join("")}
@@ -1381,7 +1399,7 @@ function updateHead() {
   if (!d || !$("#head-title")) return;
   const title = displayName(d);
   $("#head-title").textContent = title;
-  $("#head-sub").textContent = t("head.sub", { model: d.base_model || t("head.no_model"), voice: isApiVoice(d.voice) || isQwenVoice(d.voice) ? voiceName(d.voice) : d.voice, langs: langsSummary(d) });
+  $("#head-sub").textContent = t("head.sub_nomodel", { voice: isApiVoice(d.voice) || isQwenVoice(d.voice) ? voiceName(d.voice) : d.voice, langs: langsSummary(d) });
   const { h, s } = assistantColor(d);
   $$(".js-assistant-avatar").forEach((av) => { av.textContent = d.name ? title[0] : "+"; });
   // El escenario (y el aro del modo voz) y la vista previa toman el color.
@@ -3373,16 +3391,12 @@ function renderChat() {
   if (!box) return;
   CHAT.shown = CHAT.messages.length; // al abrir o cambiar de modo, sin animar lo que ya estaba
   const voiceMode = CHAT.mode === "voice";
-  const tab = (mode, icon, help) => `<button type="button" role="tab" data-chat-mode="${mode}" class="${CHAT.mode === mode ? "active" : ""}"
-    aria-selected="${CHAT.mode === mode}" title="${esc(t(help))}">${icon}<span>${esc(t(`chat.mode_${mode}`))}</span></button>`;
   box.className = `stage mode-${CHAT.mode}`;
   box.innerHTML = `
     <header class="stage-head">
       <button class="icon-btn nav-open-btn" type="button" data-nav-act="open" aria-label="${esc(t("nav.open_menu"))}" title="${esc(t("nav.open_menu"))}">${svgIcon("menu", 20)}</button>
       <span class="avatar orb-avatar js-assistant-avatar" id="head-avatar" aria-hidden="true"></span>
       <div class="head-text"><h1 id="head-title"></h1><p id="head-sub"></p></div>
-      <div class="segmented" role="tablist">${tab("text", ICON.chat, "chat.mode_text_help")}${tab("voice", ICON.wave, "chat.mode_voice_help")}</div>
-      <details class="menu ctx-meter" id="ctx-meter">${ctxMeterHtml()}</details>
       <details class="menu chat-more">
         <summary class="icon-btn" aria-label="${esc(t("chat.more"))}" title="${esc(t("chat.more"))}">${ICON.more}</summary>
         <div class="menu-pop">
@@ -3715,6 +3729,16 @@ function focusPlace(ref) {
   marker.openPopup();
 }
 
+// Text / voice switch and the context ring: next to the send button (text)
+// or under the microphone (voice).
+function chatTools() {
+  const tab = (mode, icon, help) => `<button type="button" role="tab" data-chat-mode="${mode}" class="${CHAT.mode === mode ? "active" : ""}"
+    aria-selected="${CHAT.mode === mode}" aria-label="${esc(t(`chat.mode_${mode}`))}" title="${esc(t(help))}">${icon}</button>`;
+  return `<div class="chat-tools">
+    <div class="segmented compact" role="tablist">${tab("text", ICON.chat, "chat.mode_text_help")}${tab("voice", ICON.wave, "chat.mode_voice_help")}</div>
+    <details class="menu ctx-meter" id="ctx-meter">${ctxMeterHtml()}</details></div>`;
+}
+
 function renderChatFoot() {
   const foot = $("#chat-foot");
   if (!foot) return;
@@ -3740,6 +3764,7 @@ function renderChatFoot() {
           aria-label="${esc(t("cam.open"))}" title="${esc(t("cam.open"))}">${ICON.camera}</button>
         <input type="file" id="cam-input" accept="image/*" capture="environment" hidden>` : ""}
         <textarea id="chat-input" rows="1" placeholder="${esc(t(window.matchMedia("(max-width: 860px), (pointer: coarse)").matches ? "chat.ph_short" : "chat.ph"))}" ${CHAT.busy ? "disabled" : ""}></textarea>
+        ${chatTools()}
         ${CHAT.busy
     ? `<button class="send-btn stop" type="button" data-chat-act="stop-gen" aria-label="${esc(t("chat.stop_gen"))}" title="${esc(t("chat.stop_gen"))}">${ICON.stop}</button>`
     : `<button class="send-btn" type="button" data-chat-act="send" ${attachBusy() ? "disabled" : ""} aria-label="${esc(t("chat.send"))}" title="${esc(t("chat.send"))}">${ICON.send}</button>`}
@@ -3774,7 +3799,7 @@ function renderChatFoot() {
     foot.innerHTML = voiceSides(`<div class="mic-wrap">
       <button class="round-btn mic-toggle ${muted ? "mic-off" : "mic-on"}" type="button" data-chat-act="conv-mute" aria-pressed="${muted}" aria-label="${esc(mlabel)}" title="${esc(mlabel)}">
         ${muted ? ICON.micMuted : ICON.mic}</button>
-      <small class="round-hint">${esc(t(muted ? "conv.muted_hint" : CHAT.speaking ? "conv.barge_hint" : "conv.mute_hint"))}</small></div>`);
+      <small class="round-hint">${esc(t(muted ? "conv.muted_hint" : CHAT.speaking ? "conv.barge_hint" : "conv.mute_hint"))}</small></div>`) + chatTools();
     return;
   }
   const interrupt = CHAT.speaking || CHAT.busy;
@@ -3783,7 +3808,7 @@ function renderChatFoot() {
   foot.innerHTML = voiceSides(`<div class="mic-wrap">
     <button class="round-btn ${active || interrupt ? "end" : "start"} ${interrupt ? "interrupt" : ""}" type="button" data-chat-act="${btnAct}" aria-label="${esc(btnLabel)}" title="${esc(btnLabel)}">
       ${active || interrupt ? ICON.close : ICON.mic}</button>
-    <small class="round-hint">${interrupt ? esc(t("conv.interrupt_hint")) : ""}</small></div>`);
+    <small class="round-hint">${interrupt ? esc(t("conv.interrupt_hint")) : ""}</small></div>`) + chatTools();
 }
 
 function setConvState(state, note = "") {

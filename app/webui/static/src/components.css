@@ -2020,3 +2020,29 @@ a.icon-btn { text-decoration: none; }
 .perm-card p { margin: 0; word-break: break-all; }
 .perm-detail { margin: 0; max-height: 140px; overflow: auto; font-size: 12px; white-space: pre-wrap; background: rgba(127, 127, 127, 0.1); border-radius: 8px; padding: 8px; }
 .perm-acts { display: flex; gap: 8px; flex-wrap: wrap; }
+
+/* Text/voice switch and context ring next to the send button (app.js: chatTools) */
+.chat-tools { display: flex; align-items: center; gap: 4px; align-self: flex-end; }
+.segmented.compact { padding: 2px; }
+.segmented.compact button { padding: 6px 9px; }
+.segmented.compact button span { display: none; }
+.voice-stage .chat-tools { justify-content: center; align-self: center; margin-top: 10px; }
+.chat-tools .ctx-pop { right: 0; left: auto; }
+
+/* Artifacts and commands in the chat (features.js: FEATURE_ROLES.artifact / .cmd) */
+.msg.art-card, .msg.cmd-card { display: flex; flex-direction: column; align-items: stretch; gap: 0; align-self: stretch; max-width: 100%; border: 1px solid var(--border); border-radius: 14px; background: var(--panel); padding: 10px 12px; }
+.art-head { display: flex; align-items: center; gap: 10px; }
+.art-title { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.art-title small { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.art-acts { display: flex; gap: 6px; flex-wrap: wrap; }
+.art-preview { margin-top: 10px; }
+.art-frame { width: 100%; height: 420px; border: 1px solid var(--border); border-radius: 10px; background: #fff; resize: vertical; }
+.art-img { max-width: 100%; border-radius: 10px; }
+.art-code, .cmd-out { margin: 0; max-height: 420px; overflow: auto; font-size: 12.5px; line-height: 1.45; background: var(--panel-2); border-radius: 10px; padding: 10px 12px; white-space: pre; }
+.art-md { max-height: 420px; overflow: auto; }
+.cmd-card summary { display: flex; align-items: center; gap: 8px; cursor: pointer; list-style: none; }
+.cmd-card summary::-webkit-details-marker { display: none; }
+.cmd-line { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; }
+.cmd-meta { color: var(--muted); font-size: 12px; margin: 8px 0 6px; }
+.cmd-out { white-space: pre-wrap; word-break: break-word; }
+.fold-settings { margin-top: 14px; display: grid; gap: 12px; }

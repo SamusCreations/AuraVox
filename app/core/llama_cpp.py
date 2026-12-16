@@ -551,6 +551,10 @@ def provider() -> dict:
     return {"id": "llamacpp", "name": "llama.cpp", "kind": "openai", "base_url": f"{base_url()}/v1"}
 
 
+# Reasoning tokens per effort level (-1 = no limit).
+THINK_BUDGETS = {"low": 1024, "medium": 4096, "high": -1}
+
+
 def tweak_request(body: dict, req: dict) -> dict:
     """Ollama-only options mapped to llama-server's."""
     opts = body.get("options") or {}
@@ -561,7 +565,13 @@ def tweak_request(body: dict, req: dict) -> dict:
     # Ollama's "think": thinking models (Gemma 4, Qwen 3…) think unless told not to.
     # AuraVox never asks for it; the server also runs with reasoning-budget 0
     # because Gemma 4 sometimes starts a thought channel on its own.
-    req["chat_template_kwargs"] = {"enable_thinking": bool(body.get("think"))}
+    think = body.get("think")
+    req["chat_template_kwargs"] = {"enable_thinking": bool(think)}
+    if think:
+        # The assistant's effort: a per-request budget over the server's 0
+        # (both names: newer builds read reasoning_budget_tokens).
+        budget = THINK_BUDGETS.get(think if isinstance(think, str) else "high", -1)
+        req["reasoning_budget_tokens"] = req["thinking_budget_tokens"] = budget
     req["cache_prompt"] = True
     msgs = req.get("messages") or []
     if isinstance(body.get("format"), dict) and msgs and msgs[-1].get("role") == "system":

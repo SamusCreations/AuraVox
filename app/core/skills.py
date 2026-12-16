@@ -126,7 +126,7 @@ def _ensure_builtin() -> None:
         if _builtin_loaded:
             return
         _builtin_loaded = True
-    from app.skills import folders, knowledge, lists, memory, reminders, routines
+    from app.skills import artifacts, commands, folders, knowledge, lists, memory, reminders, routines
 
     register(memory)
     register(reminders)
@@ -134,6 +134,8 @@ def _ensure_builtin() -> None:
     register(knowledge)
     register(routines)
     register(folders)
+    register(commands)
+    register(artifacts)
     from app.core import mcp_client, plugins
 
     register(plugins)

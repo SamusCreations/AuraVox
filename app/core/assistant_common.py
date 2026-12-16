@@ -1330,6 +1330,9 @@ def _needs_tool(ollama_url, model, keep_alive, tools, history, assistant_name=No
     return ({**data, "seconds": round(time.time() - t0, 2)}) if data else None
 
 
+EFFORT_LEVELS = ("off", "low", "medium", "high")
+
+
 def ask_with_tools(
     ollama_url: str,
     model: str,
@@ -1355,6 +1358,7 @@ def ask_with_tools(
     dynamic_context: str = None,
     expressiveness: str = "lots",
     voice_tones: bool = False,
+    effort: str = "off",
 ) -> str:
     """Lógica común de conversación con herramientas para cualquier
     asistente de assistants.yaml. Llama directo a `model` (el base_model de
@@ -1551,7 +1555,11 @@ def ask_with_tools(
         final_only = tool_rounds >= max_tool_rounds
         body = {
             "model": model,
-            "think": False,  # no todos los modelos soportan "thinking"; Ollama lo ignora si no aplica
+            # The assistant's effort ("off" | "low" | "medium" | "high"): off =
+            # no thinking; a level reaches Ollama as on/off (levels for gpt-oss),
+            # llama.cpp as a reasoning budget, OpenAI-compatible APIs as
+            # reasoning_effort (see llm_remote / llama_cpp.tweak_request).
+            "think": effort if effort in EFFORT_LEVELS[1:] else False,
             "messages": working,
             "options": {
                 "temperature": temperature,
