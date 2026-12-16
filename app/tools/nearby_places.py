@@ -564,9 +564,16 @@ def locate_place(arguments: dict) -> dict:
     where = ", ".join(part.strip() for part in (p.get("display_name") or name).split(",")[:3])
     straight = _haversine_km(lat, lon, plat, plon)
     route = _route(lat, lon, plat, plon)
-    text = f"{name} ({where}): {straight:.1f} km in a straight line from where the user lives"
+    if route and route[0] < straight * 0.95:
+        # Sin camino entre los dos (otro continente, una isla): OSRM pega cada
+        # punto a la carretera más cercana y devuelve un trayecto absurdo
+        # (visto: el Bernabéu «8496 km en línea recta, 790 km por carretera»).
+        route = None
+    text =f"{name} ({where}): {straight:.1f} km in a straight line from where the user lives"
     if route:
         text += f"; about {route[0]:.0f} km by road, roughly {_minutes_text(route[1])} by car"
+    elif straight > 300:
+        text += "; there's no road route to it (you'd have to fly or cross the sea), so don't give a driving time"
     out["text"] = text + "."
     out["categoria"] = name
     out["places"] = [{"name": name, "lat": plat, "lon": plon, "dist": round(route[0] if route else straight, 1)}]

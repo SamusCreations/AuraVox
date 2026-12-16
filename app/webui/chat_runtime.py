@@ -657,7 +657,7 @@ CUES = {
 
 def chat(cfg: dict, shared_context: str, history: list, reply_lang: str, on_tool_call=None, style: str = "text",
          auto_langs=None, on_places=None, group=None, on_group=None, cue: str = None, on_file=None,
-         skill_ctx=None, on_text=None, tones: bool = False, usage: dict = None) -> tuple:
+         skill_ctx=None, on_text=None, tones: bool = False, usage: dict = None, on_search=None) -> tuple:
     """Una respuesta del asistente descrito por `cfg` (formato de
     config_store.assistant_view, puede ser un borrador sin guardar).
     Devuelve (texto, idioma de la respuesta).
@@ -678,7 +678,10 @@ def chat(cfg: dict, shared_context: str, history: list, reply_lang: str, on_tool
     `tones`: por voz, el modelo marca el tono de cada frase ({tone: …}, ver
     voice_tones_for); la respuesta devuelta trae las marcas.
     `usage`: if given, filled with the context use of the last round (see
-    context_usage) for the chat's context meter."""
+    context_usage) for the chat's context meter.
+    `on_search(evento)`: each step of a web_search as it happens (query,
+    results, pages being read; see app/tools/websearch.search) with an "id"
+    per search, for the live search viewer in the chat."""
     from app.core import skills
     from app.core.assistant_engine import OLLAMA_URL, TOOLS, call_tool
     from app.tools.nearby_places import locate_place, search_nearby
@@ -707,7 +710,13 @@ def chat(cfg: dict, shared_context: str, history: list, reply_lang: str, on_tool
 
     def logged_call_tool(name, arguments):
         t0 = time.time()
-        if name in ("find_nearby_places", "find_place"):
+        if name == "web_search" and on_search:
+            from app.tools import websearch
+
+            search_id = f"s{int(t0 * 1000)}"
+            result = websearch.web_search(str(arguments.get("query") or ""), bool(arguments.get("recent")),
+                                          on_progress=lambda ev: on_search({"id": search_id, **ev}))
+        elif name in ("find_nearby_places", "find_place"):
             found = locate_place(arguments) if name == "find_place" else search_nearby(arguments)
             result = found["text"]
             if found["places"] and on_places:

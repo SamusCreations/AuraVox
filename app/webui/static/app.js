@@ -2172,7 +2172,7 @@ function renderShared() {
   const cats = settingsCategories(admin);
   if (!S.settingsCat || !cats.some((c) => c.id === S.settingsCat)) S.settingsCat = cats[0].id;
 
-  const knownFeatureIds = new Set(["memory-card", "reminders-card", "routines-card", "plugins-card", "mcp-card", "diag-card", "backup-card"]);
+  const knownFeatureIds = new Set(["memory-card", "reminders-card", "routines-card", "plugins-card", "mcp-card", "diag-card", "backup-card", "search-live-card"]);
   const extraFeatureCards = (FEATURE_CARDS.settings || [])
     .filter((c) => c.when() && !knownFeatureIds.has(c.id))
     .map((c) => `<section class="card" id="${c.id}"></section>`)
@@ -2251,6 +2251,7 @@ function renderShared() {
           <section class="card" id="memory-card"></section>
           <section class="card" id="reminders-card"></section>
           <section class="card" id="routines-card"></section>
+          <section class="card" id="search-live-card"></section>
         </div>
 
         <div class="cfg-section" data-cfg-section="models" ${S.settingsCat === "models" ? "" : "hidden"}>

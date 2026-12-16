@@ -4781,3 +4781,93 @@ FEATURE_ROLES.cmd = (m) => {
     <pre class="cmd-out">${esc(d.output || t("cmd.no_output"))}</pre>
   </details>`;
 };
+
+// ── Visor de la búsqueda web en vivo (ver app/tools/websearch.search) ──
+// Cada búsqueda llega como eventos "search" con su id: la consulta, los
+// resultados ordenados y las páginas que se están leyendo. Se muestra como
+// una tarjeta que se va llenando y se pliega al terminar. Opcional: Ajustes
+// → Búsqueda web (se guarda en este navegador).
+function searchLiveOn() {
+  try {
+    return localStorage.getItem("search-live") !== "0";
+  } catch {
+    return true;
+  }
+}
+
+FEATURE_EVENTS.search = (ev, { epoch }) => {
+  if (!searchLiveOn() || typeof CHAT === "undefined" || epoch !== CHAT.epoch) return;
+  let m = CHAT.messages.find((x) => x.role === "search" && x.data?.id === ev.id);
+  if (ev.phase === "start") {
+    if (m) return;
+    m = { role: "search", data: { id: ev.id, query: ev.query, recent: !!ev.recent, phase: "searching", results: [], pages: {}, open: true } };
+    CHAT.messages.push(m);
+  }
+  if (!m) return;
+  const d = m.data;
+  if (ev.phase === "results") {
+    d.results = (ev.results || []).slice(0, 8);
+    d.phase = "reading";
+  } else if (ev.phase === "reading") {
+    d.pages[ev.url] = "reading";
+  } else if (ev.phase === "read") {
+    d.pages[ev.url] = ev.ok ? "read" : "failed";
+  } else if (ev.phase === "done") {
+    d.phase = "done";
+    d.seconds = ev.seconds;
+    d.open = false;
+  } else if (ev.phase === "error") {
+    d.phase = "error";
+    d.error = ev.message;
+  }
+  renderChatLog();
+};
+
+FEATURE_ROLES.search = (m, i) => {
+  const d = m.data || {};
+  const busy = d.phase === "searching" || d.phase === "reading";
+  const status = d.phase === "error" ? t("srch.error")
+    : d.phase === "done" ? t("srch.done", { n: d.results.length, s: d.seconds ?? "" })
+    : t(d.phase === "reading" ? "srch.reading" : "srch.searching");
+  const state = (url) => (d.pages || {})[url];
+  const items = (d.results || []).map((r, k) => {
+    const st = state(r.url);
+    const tag = st === "reading" ? `<span class="sc-state busy">${esc(t("srch.page_reading"))}</span>`
+      : st === "read" ? `<span class="sc-state ok">${esc(t("srch.page_read"))}</span>` : "";
+    const title = r.url
+      ? `<a href="${esc(r.url)}" target="_blank" rel="noopener noreferrer">${esc(r.title || r.url)}</a>`
+      : `<span>${esc(r.title)}</span>`;
+    return `<li class="sc-item"><span class="sc-n">${k + 1}</span><div class="sc-body">
+      <div class="sc-title">${title}${tag}</div>
+      <small class="sc-meta">${esc([r.domain, r.date].filter(Boolean).join(" · "))}</small>
+      ${r.snippet ? `<p class="sc-snip">${esc(r.snippet.slice(0, 220))}</p>` : ""}</div></li>`;
+  }).join("");
+  return `<details class="msg search-card ${busy ? "busy" : ""}" data-search="${i}" ${d.open || busy ? "open" : ""}>
+    <summary>${svgIcon("globe", 15)}<span class="sc-q">${esc(d.query || "")}</span>
+      ${d.recent ? `<span class="badge">${esc(t("srch.recent"))}</span>` : ""}
+      <span class="badge ${d.phase === "error" ? "bad" : busy ? "" : "good"}">${busy ? '<span class="sc-dot"></span>' : ""}${esc(status)}</span></summary>
+    ${d.error ? `<div class="cmd-meta">${esc(d.error)}</div>` : ""}
+    ${items ? `<ol class="sc-list">${items}</ol>` : busy ? `<div class="cmd-meta">${esc(t("srch.waiting"))}</div>` : ""}
+  </details>`;
+};
+
+// Abrir/cerrar la tarjeta a mano se recuerda (si no, cada repintado la cerraba).
+document.addEventListener("toggle", (e) => {
+  const box = e.target;
+  if (!box.matches?.("details[data-search]") || typeof CHAT === "undefined") return;
+  const m = CHAT.messages[Number(box.dataset.search)];
+  if (m?.role === "search") m.data.open = box.open;
+}, true);
+
+FEATURE_CARDS.settings.push({
+  id: "search-live-card",
+  when: () => true,
+  render: () => {
+    const box = $("#search-live-card");
+    box.innerHTML = `<div class="card-head"><div><h2>🔎 ${esc(t("srch.title"))}</h2><p>${esc(t("srch.sub"))}</p></div></div>
+      <label class="switch"><input type="checkbox" id="search-live" ${searchLiveOn() ? "checked" : ""}><span class="track"></span>${esc(t("srch.live"))}</label>`;
+    $("#search-live").onchange = (e) => {
+      try { localStorage.setItem("search-live", e.target.checked ? "1" : "0"); } catch { /* sin almacenamiento local */ }
+    };
+  },
+});

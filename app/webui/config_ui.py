@@ -2563,6 +2563,8 @@ class Handler(BaseHTTPRequestHandler):
                     on_text=on_text,
                     tones=tones,
                     usage=usage,
+                    # Cada paso de una búsqueda web: el visor en vivo de la página.
+                    on_search=lambda ev: emit({"type": "search", **ev}),
                 )
             if splitter:
                 shown, said = splitter.finish()
